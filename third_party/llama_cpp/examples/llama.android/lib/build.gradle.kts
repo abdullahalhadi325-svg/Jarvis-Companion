@@ -65,9 +65,10 @@ dependencies {
 
 // Vendor tree (50MB+) is not in the snapshot push; fetch pinned upstream
 // sources at build time if absent. Pin: see VENDOR.md.
+val llamaVendorRootPath = projectDir.resolve("../../..").canonicalPath
 val fetchLlamaVendor by tasks.registering {
     doLast {
-        val vendorRoot = projectDir.resolve("../../../..").canonicalFile
+        val vendorRoot = File(llamaVendorRootPath)
         if (!vendorRoot.resolve("CMakeLists.txt").exists()) {
             val sha = "7b923e60af99239b876f33c192b736623ab573cf"
             val tmp = File(System.getProperty("java.io.tmpdir"), "llama-$sha.tar.gz")
