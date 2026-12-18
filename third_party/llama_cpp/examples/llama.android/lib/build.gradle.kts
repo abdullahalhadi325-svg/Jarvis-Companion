@@ -62,3 +62,33 @@ dependencies {
 
     testImplementation(libs.junit)
 }
+
+// Vendor tree (50MB+) is not in the snapshot push; fetch pinned upstream
+// sources at build time if absent. Pin: see VENDOR.md.
+val fetchLlamaVendor by tasks.registering {
+    doLast {
+        val vendorRoot = projectDir.resolve("../../../..").canonicalFile
+        if (!vendorRoot.resolve("CMakeLists.txt").exists()) {
+            val sha = "7b923e60af99239b876f33c192b736623ab573cf"
+            val tmp = File(System.getProperty("java.io.tmpdir"), "llama-$sha.tar.gz")
+            if (!tmp.exists() || tmp.length() == 0L) {
+                val url = "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$sha"
+                val proc = ProcessBuilder("curl", "-fL", "-o", tmp.absolutePath, url)
+                    .inheritIO().start()
+                check(proc.waitFor() == 0) { "llama.cpp vendor download failed" }
+            }
+            vendorRoot.mkdirs()
+            val tar = ProcessBuilder(
+                "tar", "-xzf", tmp.absolutePath, "-C", vendorRoot.absolutePath,
+                "--strip-components=1", "--wildcards",
+                "*/CMakeLists.txt", "*/LICENSE", "*/licenses/*", "*/cmake/*",
+                "*/ggml/*", "*/src/*", "*/include/*", "*/common/*", "*/vendor/*",
+            ).inheritIO().start()
+            check(tar.waitFor() == 0) { "llama.cpp vendor extract failed" }
+            check(vendorRoot.resolve("CMakeLists.txt").exists()) { "vendor tree incomplete" }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(fetchLlamaVendor) }
+tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }
+    .configureEach { dependsOn(fetchLlamaVendor) }

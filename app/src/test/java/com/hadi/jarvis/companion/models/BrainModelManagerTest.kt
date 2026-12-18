@@ -132,7 +132,7 @@ class BrainModelManagerTest {
             source = "test",
         )
 
-        val manager = BrainModelManager(mockContext, fakeBridge, listOf(entry))
+        val manager = BrainModelManager(filesDir, fakeBridge, listOf(entry))
         val stream = ByteArrayInputStream(bytes)
         val success = manager.importModelFromStream("qwen3-0.6b-q4_0", stream, "imported.gguf")
 
@@ -162,7 +162,7 @@ class BrainModelManagerTest {
             source = "test",
         )
 
-        val manager = BrainModelManager(mockContext, fakeBridge, listOf(entry))
+        val manager = BrainModelManager(filesDir, fakeBridge, listOf(entry))
         manager.importModelFromStream("qwen3-1.7b-q4_k_m", ByteArrayInputStream(corruptBytes), "corrupt.gguf")
 
         val loaded = manager.loadModel("qwen3-1.7b-q4_k_m")
@@ -185,7 +185,7 @@ class BrainModelManagerTest {
             license = "Apache-2.0",
             source = "test",
         )
-        val manager = BrainModelManager(mockContext, fakeBridge, listOf(entry))
+        val manager = BrainModelManager(filesDir, fakeBridge, listOf(entry))
         manager.importModelFromStream("qwen3-0.6b-q4_0", ByteArrayInputStream(validBytes), "model.gguf")
 
         // Without confirmation -> refuses delete
@@ -224,7 +224,7 @@ class BrainModelManagerTest {
             source = "test",
         )
 
-        val manager = BrainModelManager(mockContext, fakeBridge, listOf(slmEntry, llmEntry))
+        val manager = BrainModelManager(filesDir, fakeBridge, listOf(slmEntry, llmEntry))
         manager.importModelFromStream("qwen3-0.6b-q4_0", ByteArrayInputStream(slmBytes), "slm.gguf")
         manager.importModelFromStream("qwen3-1.7b-q4_k_m", ByteArrayInputStream(llmBytes), "llm.gguf")
 

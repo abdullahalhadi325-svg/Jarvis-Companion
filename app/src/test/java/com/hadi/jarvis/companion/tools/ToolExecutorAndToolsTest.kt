@@ -51,7 +51,7 @@ class ToolExecutorAndToolsTest {
         source: ProposalSource = ProposalSource.L0,
         onlineProvider: OnlineProvider? = if (source == ProposalSource.ONLINE) OnlineProvider.GEMINI else null,
         origin: ProposalOrigin = ProposalOrigin.USER_INSTRUCTION,
-    ): ToolProposal = testProposal(id, tool, params, reason, source, onlineProvider, origin)
+    ): ToolProposal = ToolProposal(id, tool, params, reason, source, onlineProvider, origin)
 
     private class FakePhoneAdapter : PhoneServiceAdapter {
         var wallClock = WallClockReading(2026, 12, 18, DayOfWeek.FRIDAY, 9, 5)
@@ -196,13 +196,13 @@ class ToolExecutorAndToolsTest {
         }
         val h = createHarness(extraDefinitions = listOf(extra))
 
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t1")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("u1", "unknown_tool", emptyMap(), "r", ProposalSource.ONLINE), FenceLevel.SAFE), "t2")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("e1", "tell_time", mapOf("otp" to "1234"), "r", ProposalSource.LOCAL_LLM), FenceLevel.SAFE), "t3")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("a1", "open_app", mapOf("app" to "bank"), "r", ProposalSource.CLAUDE), FenceLevel.SAFE), "t4")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("dup1", "custom_safe", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t5")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("u1", "unknown_tool", emptyMap(), "r", ProposalSource.ONLINE), FenceLevel.SAFE), "t2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("e1", "tell_time", mapOf("otp" to "1234"), "r", ProposalSource.LOCAL_LLM), FenceLevel.SAFE), "t3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("a1", "open_app", mapOf("app" to "bank"), "r", ProposalSource.CLAUDE), FenceLevel.SAFE), "t4")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("dup1", "custom_safe", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t5")
         h.pump()
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("dup1", "custom_safe", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t6")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("dup1", "custom_safe", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t6")
         h.pump()
 
         val receipts = h.receipts()
@@ -241,7 +241,7 @@ class ToolExecutorAndToolsTest {
         // Claimed FenceLevel.SAFE downgrade must lose to registry CONFIRM!
         h.bus.publish(
             JarvisEvent.ToolProposed(
-                ToolProposal("c1", "fake_confirm", emptyMap(), "r", ProposalSource.SLM_ROUTER),
+                testProposal("c1", "fake_confirm", emptyMap(), "r", ProposalSource.SLM_ROUTER),
                 fence = FenceLevel.SAFE,
             ),
             turnId = "turn-c1",
@@ -282,7 +282,7 @@ class ToolExecutorAndToolsTest {
             ToolExecutionOutcome.Verified("should not run")
         }
         val h = createHarness(extraDefinitions = listOf(fakeConfirm))
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("c2", "fake_confirm", emptyMap(), "r", ProposalSource.USER_UI), FenceLevel.CONFIRM), "tc2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("c2", "fake_confirm", emptyMap(), "r", ProposalSource.USER_UI), FenceLevel.CONFIRM), "tc2")
         h.pump()
         h.bus.publish(JarvisEvent.ConfirmationDenied("c2", DenialReason.USER), "tc2")
         h.pump()
@@ -303,7 +303,7 @@ class ToolExecutorAndToolsTest {
             ToolExecutionOutcome.Verified("late run")
         }
         val h = createHarness(extraDefinitions = listOf(fakeConfirm))
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("c3", "fake_confirm", emptyMap(), "r", ProposalSource.L0), FenceLevel.CONFIRM), "tc3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("c3", "fake_confirm", emptyMap(), "r", ProposalSource.L0), FenceLevel.CONFIRM), "tc3")
         h.pump()
 
         h.scope.testScheduler.advanceTimeBy(29_999L)
@@ -329,23 +329,41 @@ class ToolExecutorAndToolsTest {
     }
 
     @Test
-    fun `RED never executes even when claiming SAFE and granting confirmation`() {
+    fun `RED requires TAP confirmation only, rejects VOICE, expires cleanly, and executes once on TAP`() {
         val runs = AtomicInteger(0)
         val fakeRed = ToolDefinition("fake_red", FenceLevel.RED) { _, _ ->
             runs.incrementAndGet()
-            ToolExecutionOutcome.Verified("danger")
+            ToolExecutionOutcome.Verified("danger done")
         }
         val h = createHarness(extraDefinitions = listOf(fakeRed))
 
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("r1", "fake_red", emptyMap(), "r", ProposalSource.ONLINE), FenceLevel.SAFE), "tr1")
+        // Voice grant must NOT execute RED
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("r1", "fake_red", emptyMap(), "r", ProposalSource.ONLINE), FenceLevel.SAFE), "tr1")
+        h.pump()
+        assertEquals(0, runs.get())
+        val req1 = h.events.mapNotNull { it.event as? JarvisEvent.ConfirmationRequested }.single()
+        assertEquals(FenceLevel.RED, req1.fence)
+
+        h.bus.publish(JarvisEvent.ConfirmationGranted("r1", ConfirmationMethod.VOICE), "tr1")
+        h.pump()
+        assertEquals(0, runs.get())
+        assertTrue(h.receipts().isEmpty())
+
+        // TAP grant executes strictly once (duplicate ignored)
+        h.bus.publish(JarvisEvent.ConfirmationGranted("r1", ConfirmationMethod.TAP), "tr1")
         h.bus.publish(JarvisEvent.ConfirmationGranted("r1", ConfirmationMethod.TAP), "tr1")
         h.pump()
+        assertEquals(1, runs.get())
+        assertEquals(ReceiptOutcome.VERIFIED, h.receipts().single().outcome)
+        assertEquals(FenceLevel.RED, h.receipts().single().fence)
 
-        assertEquals(0, runs.get())
-        assertTrue(h.events.none { it.event is JarvisEvent.ConfirmationRequested })
-        val receipt = h.receipts().single()
-        assertEquals(ReceiptOutcome.REFUSED, receipt.outcome)
-        assertEquals(FenceLevel.RED, receipt.fence)
+        // Expiry executes 0
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("r3", "fake_red", emptyMap(), "r", ProposalSource.ONLINE), FenceLevel.SAFE), "tr3")
+        h.pump()
+        h.scope.testScheduler.advanceTimeBy(30_000L)
+        h.pump()
+        assertEquals(1, runs.get())
+        assertEquals(ReceiptOutcome.EXPIRED, h.receipts().last().outcome)
     }
 
     // ---- 9 Frozen Tools against FakePhoneAdapter ----
@@ -354,8 +372,8 @@ class ToolExecutorAndToolsTest {
     fun `tell_time and tell_date format Bengali accurately for fixed wall clocks`() {
         val h = createHarness()
         h.adapter.wallClock = WallClockReading(2026, 12, 18, DayOfWeek.FRIDAY, 9, 5)
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("t1", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tt1")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("d1", "tell_date", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "td1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("t1", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tt1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("d1", "tell_date", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "td1")
         h.pump()
 
         val timeReceipt = h.receipts()[0]
@@ -371,19 +389,19 @@ class ToolExecutorAndToolsTest {
     fun `tell_battery verifies valid reading and fails out-of-range or unavailable readings`() {
         val h = createHarness()
         h.adapter.batteryReading = BatteryReading.Available(73)
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("b1", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("b1", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb1")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
         assertEquals("ব্যাটারি এখন ৭৩ শতাংশ।", h.receipts().last().proofBn)
 
         h.adapter.batteryReading = BatteryReading.Available(105)
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("b2", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("b2", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb2")
         h.pump()
         assertEquals(ReceiptOutcome.FAILED, h.receipts().last().outcome)
         assertNull(h.receipts().last().proofBn)
 
         h.adapter.batteryReading = BatteryReading.Unavailable("sensor missing")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("b3", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("b3", "tell_battery", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tb3")
         h.pump()
         assertEquals(ReceiptOutcome.FAILED, h.receipts().last().outcome)
     }
@@ -391,21 +409,21 @@ class ToolExecutorAndToolsTest {
     @Test
     fun `torch_on and torch_off handle verified, unverified callback, and no-hardware paths`() {
         val h = createHarness()
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("th1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth1")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("th2", "torch_off", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("th1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("th2", "torch_off", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth2")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts()[0].outcome)
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts()[1].outcome)
 
         h.adapter.torchReadState = TorchStateReading.Unknown("no callback")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("th3", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("th3", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth3")
         h.pump()
         assertEquals(ReceiptOutcome.UNVERIFIED, h.receipts()[2].outcome)
         assertNotNull(h.receipts()[2].proofBn)
         assertNull(h.receipts()[2].failureReasonBn)
 
         h.adapter.hasTorch = false
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("th4", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth4")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("th4", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tth4")
         h.pump()
         assertEquals(ReceiptOutcome.FAILED, h.receipts()[3].outcome)
     }
@@ -416,40 +434,40 @@ class ToolExecutorAndToolsTest {
         h.adapter.volumeReading = VolumeReading.Available(VolumeState(current = 6, max = 15))
 
         // Mute from 6 -> 0 (remembered = 6)
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v1", "volume_mute", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v1", "volume_mute", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv1")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
         assertEquals(0, h.adapter.setVolumeCalls.last())
 
         // Volume up immediately after mute -> restores 6 + 1 = 7
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v2", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v2", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv2")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
         assertEquals(7, h.adapter.setVolumeCalls.last())
 
         // Volume down from 7 -> 6
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v3", "volume_down", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v3", "volume_down", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv3")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
         assertEquals(6, h.adapter.setVolumeCalls.last())
 
         // Already at max -> VERIFIED without modifying
         h.adapter.volumeReading = VolumeReading.Available(VolumeState(current = 15, max = 15))
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v4", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv4")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v4", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv4")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
         assertTrue(h.receipts().last().proofBn!!.contains("সর্বোচ্চ"))
 
         // Already at 0 -> VERIFIED
         h.adapter.volumeReading = VolumeReading.Available(VolumeState(current = 0, max = 15))
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v5", "volume_mute", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv5")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v5", "volume_mute", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv5")
         h.pump()
         assertEquals(ReceiptOutcome.VERIFIED, h.receipts().last().outcome)
 
         // Mismatch readback after set -> UNVERIFIED
         h.adapter.volumeReading = VolumeReading.Available(VolumeState(current = 5, max = 15))
         h.adapter.volumeAfterSetReading = VolumeReading.Available(VolumeState(current = 5, max = 15))
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("v6", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv6")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("v6", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tv6")
         h.pump()
         assertEquals(ReceiptOutcome.UNVERIFIED, h.receipts().last().outcome)
     }
@@ -460,9 +478,9 @@ class ToolExecutorAndToolsTest {
         h.adapter.appResolutionByKey["gallery"] = AppResolutionResult.Ambiguous("gallery", listOf("Gallery", "Photos"))
         h.adapter.appResolutionByKey["messenger"] = AppResolutionResult.NotFound("messenger")
 
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("o1", "open_app", mapOf("app" to "facebook"), "r", ProposalSource.L0), FenceLevel.SAFE), "to1")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("o2", "open_app", mapOf("app" to "messenger"), "r", ProposalSource.L0), FenceLevel.SAFE), "to2")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("o3", "open_app", mapOf("app" to "gallery"), "r", ProposalSource.L0), FenceLevel.SAFE), "to3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("o1", "open_app", mapOf("app" to "facebook"), "r", ProposalSource.L0), FenceLevel.SAFE), "to1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("o2", "open_app", mapOf("app" to "messenger"), "r", ProposalSource.L0), FenceLevel.SAFE), "to2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("o3", "open_app", mapOf("app" to "gallery"), "r", ProposalSource.L0), FenceLevel.SAFE), "to3")
         h.pump()
 
         assertEquals(1, h.adapter.launchCalls.size)
@@ -486,14 +504,14 @@ class ToolExecutorAndToolsTest {
         h.adapter.locked = true
 
         // Safe info tool runs immediately
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("lk1", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tlk1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("lk1", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "tlk1")
         // open_app refused immediately
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("lk2", "open_app", mapOf("app" to "facebook"), "r", ProposalSource.L0), FenceLevel.SAFE), "tlk2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("lk2", "open_app", mapOf("app" to "facebook"), "r", ProposalSource.L0), FenceLevel.SAFE), "tlk2")
         // Hold 3 FIFO items, 4th refused
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("h1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th1")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("h2", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th2")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("h3", "volume_down", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th3")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("h4", "torch_off", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th4")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("h1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("h2", "volume_up", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th2")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("h3", "volume_down", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th3")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("h4", "torch_off", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "th4")
         h.pump()
 
         assertEquals(6, h.receipts().size)
@@ -531,7 +549,7 @@ class ToolExecutorAndToolsTest {
         val h = createHarness()
         h.adapter.locked = true
 
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("hx1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "thx1")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("hx1", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "thx1")
         h.pump()
         assertEquals(ReceiptOutcome.HELD_LOCKED, h.receipts().single().outcome)
 
@@ -568,12 +586,12 @@ class ToolExecutorAndToolsTest {
 
         // 1. Pre-cancelled turn
         h.bus.publish(JarvisEvent.TurnCancelled(com.hadi.jarvis.companion.core.CancelReason.STOP), "pre-cancel")
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("p-pre", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "pre-cancel")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("p-pre", "tell_time", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "pre-cancel")
         h.pump()
         assertEquals(ReceiptOutcome.STOPPED, h.receipts().single().outcome)
 
         // 2. Pending confirmation cancelled by StopTriggered
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("p-conf", "confirm_tool", emptyMap(), "r", ProposalSource.L0), FenceLevel.CONFIRM), "t-conf")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("p-conf", "confirm_tool", emptyMap(), "r", ProposalSource.L0), FenceLevel.CONFIRM), "t-conf")
         h.pump()
         h.bus.publish(JarvisEvent.StopTriggered, "t-conf")
         h.pump()
@@ -583,7 +601,7 @@ class ToolExecutorAndToolsTest {
 
         // 3. Held command cancelled by StopTriggered
         h.adapter.locked = true
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("p-held", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t-held")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("p-held", "torch_on", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t-held")
         h.pump()
         assertEquals(ReceiptOutcome.HELD_LOCKED, h.receipts().last().outcome)
         h.bus.publish(JarvisEvent.StopTriggered, null)
@@ -597,7 +615,7 @@ class ToolExecutorAndToolsTest {
 
         // 4. Running cancellable tool stopped mid-flight -> single STOPPED receipt
         h.adapter.locked = false
-        h.bus.publish(JarvisEvent.ToolProposed(ToolProposal("p-run", "slow_tool", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t-run")
+        h.bus.publish(JarvisEvent.ToolProposed(testProposal("p-run", "slow_tool", emptyMap(), "r", ProposalSource.L0), FenceLevel.SAFE), "t-run")
         h.pump()
         assertTrue(startedGate.isCompleted)
         h.bus.publish(JarvisEvent.TurnCancelled(com.hadi.jarvis.companion.core.CancelReason.STOP), "t-run")

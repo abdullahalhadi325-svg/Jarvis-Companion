@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,15 +57,28 @@ fun ModelsScreen(
     onImportModel: (String, Uri) -> Unit,
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    brainModels: List<BrainModelEntryUi> = emptyList(),
+    profileBanner: DeviceProfileBannerUi? = null,
+    onDownloadBrainModel: (String) -> Unit = {},
+    onImportBrainModel: (String, Uri) -> Unit = { _, _ -> },
+    onDeleteBrainModel: (String) -> Unit = {},
+    onLoadBrainModel: (String) -> Unit = {},
+    onUnloadBrainModels: () -> Unit = {},
+    onOpenOnlineBrain: (() -> Unit)? = null,
 ) {
     var pendingImportModelId by remember { mutableStateOf<String?>(null) }
+    var pendingImportIsBrain by remember { mutableStateOf(false) }
+    var deleteConfirmModel by remember { mutableStateOf<BrainModelEntryUi?>(null) }
+
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         val targetId = pendingImportModelId
+        val isBrain = pendingImportIsBrain
         pendingImportModelId = null
+        pendingImportIsBrain = false
         if (uri != null && targetId != null) {
-            onImportModel(targetId, uri)
+            if (isBrain) onImportBrainModel(targetId, uri) else onImportModel(targetId, uri)
         }
     }
 
@@ -108,6 +122,129 @@ fun ModelsScreen(
             verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (profileBanner != null) {
+                item {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 600.dp)
+                            .testTag("models_profiler_banner"),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(JarvisSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xxs),
+                        ) {
+                            Text(
+                                text = "Device Profile · ${profileBanner.tierLabel} (suggestion only)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = profileBanner.suggestionText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (profileBanner.show4GbLagWarning) {
+                                Text(
+                                    text = "Warning: On 4GB-tier devices, running a local SLM may lag. Offline conversation is not available on this tier.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            if (onOpenOnlineBrain != null) {
+                                TextButton(
+                                    onClick = onOpenOnlineBrain,
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("models_open_online_button"),
+                                ) {
+                                    Text("Configure Online Brain")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (brainModels.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Offline Brain Models (ggml-org, verified SHA-256)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 600.dp),
+                    )
+                }
+                items(brainModels, key = { "brain_${it.id}" }) { bm ->
+                    BrainModelCard(
+                        model = bm,
+                        onDownload = { onDownloadBrainModel(bm.id) },
+                        onImport = {
+                            pendingImportModelId = bm.id
+                            pendingImportIsBrain = true
+                            importLauncher.launch(arrayOf("*/*"))
+                        },
+                        onLoad = { onLoadBrainModel(bm.id) },
+                        onUnload = onUnloadBrainModels,
+                        onDeleteClick = { deleteConfirmModel = bm },
+                    )
+                }
+            }
+
+            item {
+                Text(
+                    text = "Paper Intelligence (OCR)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp),
+                )
+            }
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp)
+                        .testTag("models_ocr_status_card"),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(JarvisSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xxs),
+                    ) {
+                        Text(
+                            text = "OCR engine not installed yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Language data: not downloaded. No OCR dependency is bundled in this build.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (models.isNotEmpty() || manifestError != null) {
+                item {
+                    Text(
+                        text = "Speech Models",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 600.dp),
+                    )
+                }
+            }
+
             if (manifestError != null) {
                 item {
                     Surface(
@@ -127,7 +264,7 @@ fun ModelsScreen(
                         )
                     }
                 }
-            } else if (models.isEmpty()) {
+            } else if (models.isEmpty() && brainModels.isEmpty()) {
                 item {
                     Text(
                         text = stringResource(R.string.models_no_entries),
@@ -147,9 +284,159 @@ fun ModelsScreen(
                     onDownload = { onDownloadModel(entry.id) },
                     onImport = {
                         pendingImportModelId = entry.id
+                        pendingImportIsBrain = false
                         importLauncher.launch(arrayOf("*/*"))
                     },
                 )
+            }
+        }
+    }
+
+    deleteConfirmModel?.let { bm ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmModel = null },
+            title = { Text("Delete model?") },
+            text = { Text("Delete ${bm.displayName} (${HomePresentation.formatBytes(bm.sizeBytes)}) from phone storage? You can download or import it again later.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteBrainModel(bm.id)
+                        deleteConfirmModel = null
+                    },
+                    modifier = Modifier.testTag("brain_model_confirm_delete_${bm.id}"),
+                ) {
+                    Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmModel = null }) {
+                    Text(stringResource(R.string.confirmation_cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun BrainModelCard(
+    model: BrainModelEntryUi,
+    onDownload: () -> Unit,
+    onImport: () -> Unit,
+    onLoad: () -> Unit,
+    onUnload: () -> Unit,
+    onDeleteClick: () -> Unit,
+) {
+    val stateColor = when {
+        model.failureReason != null -> MaterialTheme.colorScheme.error
+        model.isResident || (model.isReady && model.isVerified) -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 600.dp)
+            .testTag("brain_model_row_${model.id}"),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (model.failureReason != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(JarvisSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+        ) {
+            Text(
+                text = model.displayName,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "${model.roleLabel} · ${HomePresentation.formatBytes(model.sizeBytes)} · ${model.license}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "Source: ${model.source}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (model.isBusy) {
+                val p = model.progress
+                if (p != null) {
+                    LinearProgressIndicator(
+                        progress = { p },
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                }
+            }
+            Text(
+                text = model.failureReason?.let { "Failed: $it" } ?: model.phaseLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                color = stateColor,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!model.isReady && !model.isBusy) {
+                    Button(
+                        onClick = onDownload,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("brain_model_download_${model.id}"),
+                    ) {
+                        Text(if (model.failureReason != null) stringResource(R.string.action_retry) else stringResource(R.string.action_download))
+                    }
+                    OutlinedButton(
+                        onClick = onImport,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("brain_model_import_${model.id}"),
+                    ) {
+                        Text(stringResource(R.string.action_import))
+                    }
+                }
+                if (model.isReady && !model.isBusy) {
+                    if (model.isResident) {
+                        OutlinedButton(
+                            onClick = onUnload,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("brain_model_unload_${model.id}"),
+                        ) {
+                            Text("Unload")
+                        }
+                    } else {
+                        Button(
+                            onClick = onLoad,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("brain_model_load_${model.id}"),
+                        ) {
+                            Text("Load")
+                        }
+                    }
+                    TextButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("brain_model_delete_${model.id}"),
+                    ) {
+                        Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         }
     }

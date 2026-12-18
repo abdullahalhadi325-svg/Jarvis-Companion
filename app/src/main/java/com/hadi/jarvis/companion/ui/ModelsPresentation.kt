@@ -36,6 +36,8 @@ object ModelsPresentation {
         "stt-bn-zipformer" -> "Bangla Speech Recognition"
         "tts-bn-piper" -> "Bangla Voice (Piper)"
         "tts-espeak-data" -> "Pronunciation Data (eSpeak)"
+        "qwen3-0.6b-q4_0" -> "SLM Router (Qwen3-0.6B Q4_0)"
+        "qwen3-1.7b-q4_k_m" -> "Local LLM (Qwen3-1.7B Q4_K_M)"
         else -> entry.id
     }
 
@@ -45,6 +47,8 @@ object ModelsPresentation {
         "stt" -> "Bangla listening"
         "tts" -> "Bangla speaking"
         "tts-data" -> "Speech phoneme data"
+        "slm-router" -> "SLM routing only"
+        "local-llm" -> "Offline conversation & summaries"
         else -> kind
     }
 

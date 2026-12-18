@@ -80,4 +80,24 @@
     <string name="diagnostics_desc_orb_spike">Particle orb states, window overlay, and frame-budget telemetry</string>
     <string name="diagnostics_desc_wake_measure">Wake detection, latency, and battery benchmark runs</string>
     <string name="diagnostics_desc_phase1">Event bus, audio ring buffer, and L0 rule engine inspector</string>
+    <string name="diagnostics_desc_offline_brain">Device tier, model lifecycle, router decisions, benchmarks, and native-entry check</string>
+    <string name="offline_brain_diag_title">Offline Brain Diagnostic</string>
+    <string name="online_brain_title">Online Brain</string>
+    <string name="online_master_switch_title">Master Online Brain Switch</string>
+    <string name="online_master_switch_desc">Optional fallback when local AI cannot answer. Sensitive text never goes online.</string>
+    <string name="online_phone_only_note">API keys stay encrypted on this phone only and never sync. Changing phones requires re-entering keys.</string>
+    <string name="online_clear_clipboard_offer">Clear your clipboard after saving the key?</string>
+    <string name="online_action_log_title">Online Action Log</string>
+    <string name="online_action_log_empty">No online tool proposals recorded yet.</string>
+    <string name="online_delete_key_title">Delete API key?</string>
+    <string name="online_clear_log_title">Clear action log?</string>
+    <string name="online_clear_log_body">Remove all recorded online action log entries from this phone?</string>
+    <string name="online_test_key_button">Test Key</string>
+    <string name="online_test_key_quota_note">Uses a small amount of free quota to verify the key.</string>
+    <string name="action_save">Save</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_settings">Settings</string>
+    <string name="settings_hub_title">Settings</string>
 </resources>

@@ -76,6 +76,95 @@ import com.hadi.jarvis.companion.ui.WakeMeasureHostProvider
 import com.hadi.jarvis.companion.ui.WakeMeasureUiState
 import com.hadi.jarvis.companion.ui.WakeModeUi
 import com.hadi.jarvis.companion.ui.WakeReadinessUi
+import com.hadi.jarvis.companion.core.FenceLevel
+import com.hadi.jarvis.companion.core.OnlineProvider
+import com.hadi.jarvis.companion.core.SegmentTag
+import com.hadi.jarvis.companion.core.TaggedSegment
+import com.hadi.jarvis.companion.models.BrainModelManager
+import com.hadi.jarvis.companion.models.BrainModelState
+import com.hadi.jarvis.companion.models.LlamaBridgeState
+import com.hadi.jarvis.companion.models.RealLlamaEngineBridge
+import com.hadi.jarvis.companion.online.KeyTestResult
+import com.hadi.jarvis.companion.online.OnlineActionLogStore
+import com.hadi.jarvis.companion.online.OnlineBrainDriverImpl
+import com.hadi.jarvis.companion.online.OnlineCircuitBreaker
+import com.hadi.jarvis.companion.online.OnlineKeyVault
+import com.hadi.jarvis.companion.online.OnlineModelAllowlist
+import com.hadi.jarvis.companion.online.OnlinePreferencesStore
+import com.hadi.jarvis.companion.profiler.DeviceHardwareTier
+import com.hadi.jarvis.companion.profiler.DeviceProfiler
+import com.hadi.jarvis.companion.profiler.WarmSleepAndThermalPolicy
+import com.hadi.jarvis.companion.router.LocalLlmBudgetPolicy
+import com.hadi.jarvis.companion.router.LocalLlmEngine
+import com.hadi.jarvis.companion.router.LocalLlmResult
+import com.hadi.jarvis.companion.router.LocalTokenStreamSource
+import com.hadi.jarvis.companion.router.RouterInputs
+import com.hadi.jarvis.companion.router.SlmRouter
+import com.hadi.jarvis.companion.router.TaskComplexity
+import com.hadi.jarvis.companion.ui.BrainModelEntryUi
+import com.hadi.jarvis.companion.ui.BrainModelsHost
+import com.hadi.jarvis.companion.ui.BrainModelsHostProvider
+import com.hadi.jarvis.companion.ui.DeviceProfileBannerUi
+import com.hadi.jarvis.companion.ui.OfflineBrainDiagnosticHost
+import com.hadi.jarvis.companion.ui.OfflineBrainDiagnosticHostProvider
+import com.hadi.jarvis.companion.ui.OfflineBrainDiagnosticUiState
+import com.hadi.jarvis.companion.ui.OnlineActionLogEntryUi
+import com.hadi.jarvis.companion.ui.OnlineBrainHost
+import com.hadi.jarvis.companion.ui.OnlineBrainHostProvider
+import com.hadi.jarvis.companion.ui.OnlineBrainUiState
+import com.hadi.jarvis.companion.ui.OnlineModelOptionUi
+import com.hadi.jarvis.companion.ui.OnlineProviderCardUi
+import com.hadi.jarvis.companion.ui.OnlineToolSwitchUi
+import com.hadi.jarvis.companion.ui.RouterDecisionUi
+import com.hadi.jarvis.companion.tools.FrozenToolSpec
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import com.hadi.jarvis.companion.context.MemoryManager
+import com.hadi.jarvis.companion.core.AuditEntry
+import com.hadi.jarvis.companion.core.AuditKind
+import com.hadi.jarvis.companion.core.LayerId
+import com.hadi.jarvis.companion.core.LayerState
+import com.hadi.jarvis.companion.doctor.PhoneDoctor
+import com.hadi.jarvis.companion.doctor.PhoneDoctorMetrics
+import com.hadi.jarvis.companion.document.NotInstalledPaperOcrEngine
+import com.hadi.jarvis.companion.document.PaperIntakeItem
+import com.hadi.jarvis.companion.document.PaperReaderEngine
+import com.hadi.jarvis.companion.emergency.AbsentRemoteAuthBackend
+import com.hadi.jarvis.companion.emergency.EmergencySafetyEngine
+import com.hadi.jarvis.companion.emergency.RemoteControlGate
+import com.hadi.jarvis.companion.ledger.LedgerHealthLocationEngine
+import com.hadi.jarvis.companion.notify.NotificationHub
+import com.hadi.jarvis.companion.organizer.FileOrganizerEngine
+import com.hadi.jarvis.companion.prayer.PrayerRoutineManager
+import com.hadi.jarvis.companion.prayer.PrayerTimeCalculator
+import com.hadi.jarvis.companion.proactive.CompanionBehavior
+import com.hadi.jarvis.companion.proactive.ProactiveEngine
+import com.hadi.jarvis.companion.screen.ScreenControlGuard
+import com.hadi.jarvis.companion.ui.ActivityLogHost
+import com.hadi.jarvis.companion.ui.ActivityLogHostProvider
+import com.hadi.jarvis.companion.ui.LayerConsoleCardUi
+import com.hadi.jarvis.companion.ui.LayersHost
+import com.hadi.jarvis.companion.ui.LayersHostProvider
+import com.hadi.jarvis.companion.ui.Mp3ConsoleHost
+import com.hadi.jarvis.companion.ui.Mp3ConsoleHostProvider
+import com.hadi.jarvis.companion.ui.PermissionWizardHost
+import com.hadi.jarvis.companion.ui.PermissionWizardHostProvider
+import com.hadi.jarvis.companion.ui.WizardStepUi
+import com.hadi.jarvis.companion.vault.PersistentAuditLog
+import com.hadi.jarvis.companion.vault.SharedPrefsLayerGate
+import com.hadi.jarvis.companion.vault.VaultStore
+import com.hadi.jarvis.companion.wizard.PermissionWizardCatalog
+import com.hadi.jarvis.companion.wizard.WizardStepId
+import com.hadi.jarvis.companion.wizard.WizardStepStatus
+import com.hadi.jarvis.companion.wizard.WizardSystemStateReader
+import java.io.File
+import java.time.LocalDate
+import java.time.LocalTime
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -87,6 +176,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,7 +190,14 @@ class JarvisApplication :
     OrbSpikeHostProvider,
     WakeMeasureHostProvider,
     WakeListeningControllerProvider,
-    JarvisPhase1HostProvider {
+    JarvisPhase1HostProvider,
+    BrainModelsHostProvider,
+    OnlineBrainHostProvider,
+    OfflineBrainDiagnosticHostProvider,
+    LayersHostProvider,
+    PermissionWizardHostProvider,
+    ActivityLogHostProvider,
+    Mp3ConsoleHostProvider {
 
     override lateinit var speechSpikeHost: SpeechSpikeHost
         private set
@@ -115,6 +212,27 @@ class JarvisApplication :
         private set
 
     override lateinit var phase1Host: JarvisPhase1Host
+        private set
+
+    override lateinit var brainModelsHost: BrainModelsHost
+        private set
+
+    override lateinit var onlineBrainHost: OnlineBrainHost
+        private set
+
+    override lateinit var offlineBrainDiagnosticHost: OfflineBrainDiagnosticHost
+        private set
+
+    override lateinit var layersHost: LayersHost
+        private set
+
+    override lateinit var permissionWizardHost: PermissionWizardHost
+        private set
+
+    override lateinit var activityLogHost: ActivityLogHost
+        private set
+
+    override lateinit var mp3ConsoleHost: Mp3ConsoleHost
         private set
 
     override fun onCreate() {
@@ -251,6 +369,15 @@ class JarvisApplication :
             eventBus = phase1Bus,
         )
         val phoneAdapter = AndroidPhoneServiceAdapter(this)
+        val onlineKeyVault = OnlineKeyVault(this)
+        val onlinePrefsStore = OnlinePreferencesStore(this)
+        val onlineActionLogStore = OnlineActionLogStore(this)
+        onlineActionLogStore.pruneExpired()
+        val onlineCircuitBreaker = OnlineCircuitBreaker(
+            keyVault = onlineKeyVault,
+            preferencesStore = onlinePrefsStore,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+        )
         val phase1ToolExecutor = ToolExecutor(
             eventBus = phase1Bus,
             phoneAdapter = phoneAdapter,
@@ -258,7 +385,75 @@ class JarvisApplication :
             scope = phase1Scope,
             workerDispatcher = Dispatchers.IO,
             monotonicClockMs = SystemClock::elapsedRealtime,
+            onlineToolPolicy = onlinePrefsStore,
+            onlineActionLogSink = onlineActionLogStore,
         )
+        val llamaBridge = RealLlamaEngineBridge(
+            context = this,
+            clock = SystemClock::elapsedRealtime,
+        )
+        val brainEntries = runCatching { ModelManifestLoader.loadFromAssets(this) }
+            .getOrDefault(emptyList())
+            .filter { it.kind == "slm-router" || it.kind == "local-llm" }
+        val brainModelManager = BrainModelManager(
+            filesDir = filesDir,
+            engineBridge = llamaBridge,
+            manifestEntries = brainEntries,
+        )
+        val deviceProfiler = DeviceProfiler(this)
+        val warmSleepPolicy = WarmSleepAndThermalPolicy(clock = SystemClock::elapsedRealtime)
+        val slmRouter = SlmRouter(
+            onlineAvailability = onlineCircuitBreaker,
+            journeyLog = phase1JourneyLog,
+            clock = SystemClock::elapsedRealtime,
+        )
+        val localLlmEngine = LocalLlmEngine(
+            tokenSource = object : LocalTokenStreamSource {
+                override fun isModelLoaded(): Boolean = llamaBridge.isLoaded()
+                override fun generateTokens(formattedPrompt: String, maxTokens: Int): Flow<String> =
+                    llamaBridge.generate(formattedPrompt, maxTokens)
+                override fun cancelGeneration() = llamaBridge.unloadModel()
+            },
+            journeyLog = phase1JourneyLog,
+            clock = SystemClock::elapsedRealtime,
+        )
+        val onlineDriver = OnlineBrainDriverImpl(
+            keyVault = onlineKeyVault,
+            preferencesStore = onlinePrefsStore,
+            circuitBreaker = onlineCircuitBreaker,
+            clock = SystemClock::elapsedRealtime,
+        )
+
+        brainModelsHost = AppBrainModelsHost(
+            appContext = this,
+            scope = phase1Scope,
+            entries = brainEntries,
+            manager = brainModelManager,
+            deviceProfiler = deviceProfiler,
+        )
+        onlineBrainHost = AppOnlineBrainHost(
+            scope = phase1Scope,
+            keyVault = onlineKeyVault,
+            preferencesStore = onlinePrefsStore,
+            circuitBreaker = onlineCircuitBreaker,
+            actionLogStore = onlineActionLogStore,
+            driver = onlineDriver,
+            toolExecutor = phase1ToolExecutor,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+        )
+        offlineBrainDiagnosticHost = AppOfflineBrainDiagnosticHost(
+            scope = phase1Scope,
+            entries = brainEntries,
+            manager = brainModelManager,
+            llamaBridge = llamaBridge,
+            deviceProfiler = deviceProfiler,
+            warmSleepPolicy = warmSleepPolicy,
+            slmRouter = slmRouter,
+            localLlmEngine = localLlmEngine,
+            onlineDriver = onlineDriver,
+            journeyLog = phase1JourneyLog,
+        )
+
         val appPhase1Host = AppPhase1Host(
             scope = phase1Scope,
             eventBus = phase1Bus,
@@ -274,6 +469,61 @@ class JarvisApplication :
         phase1ToolExecutor.attachToBus()
         appPhase1Host.attachToBus()
         phase1Host = appPhase1Host
+
+        // --- Mega Packet 3 Foundations & Layer Wiring (all sensitive layers default OFF) ---
+        val auditPrefs = getSharedPreferences("jarvis_mp3_audit", Context.MODE_PRIVATE)
+        val layerPrefs = getSharedPreferences("jarvis_mp3_layers", Context.MODE_PRIVATE)
+        val vaultPrefs = getSharedPreferences("jarvis_mp3_vault", Context.MODE_PRIVATE)
+        val auditLog = PersistentAuditLog(auditPrefs)
+        val vaultStore = VaultStore(vaultPrefs)
+        vaultStore.cleanupExpired()
+
+        val prayerManager = PrayerRoutineManager()
+        val organizerEngine = FileOrganizerEngine(recycleDir = File(filesDir, "recycle_bin"))
+        val notificationHub = NotificationHub()
+        val screenGuard = ScreenControlGuard(auditLog = auditLog)
+        val ledgerEngine = LedgerHealthLocationEngine(auditLog = auditLog)
+        val memoryManager = MemoryManager(auditLog = auditLog)
+        val proactiveEngine = ProactiveEngine(auditLog = auditLog)
+        val phoneDoctor = PhoneDoctor()
+        val paperEngine = PaperReaderEngine(NotInstalledPaperOcrEngine())
+        val companionBehavior = CompanionBehavior(auditLog = auditLog)
+        val emergencyEngine = EmergencySafetyEngine(auditLog = auditLog)
+        val remoteGate = RemoteControlGate(AbsentRemoteAuthBackend(), auditLog = auditLog)
+
+        val layerGate = SharedPrefsLayerGate(
+            preferences = layerPrefs,
+            availabilityProvider = { id ->
+                when (id) {
+                    LayerId.REMOTE_CONTROL -> remoteGate.availability()
+                    LayerId.EMERGENCY_DANGER -> emergencyEngine.dangerGateStatus()
+                    LayerId.PAPER_READER -> false to NotInstalledPaperOcrEngine.STATUS_NOT_INSTALLED
+                    else -> true to null
+                }
+            },
+            auditLog = auditLog,
+        )
+        layersHost = AppLayersHost(layerGate)
+        permissionWizardHost = AppPermissionWizardHost(this)
+        activityLogHost = AppActivityLogHost(auditLog)
+        mp3ConsoleHost = AppMp3ConsoleHost(
+            appContext = this,
+            layerGate = layerGate,
+            prayerManager = prayerManager,
+            organizerEngine = organizerEngine,
+            notificationHub = notificationHub,
+            screenGuard = screenGuard,
+            ledgerEngine = ledgerEngine,
+            memoryManager = memoryManager,
+            proactiveEngine = proactiveEngine,
+            phoneDoctor = phoneDoctor,
+            paperEngine = paperEngine,
+            companionBehavior = companionBehavior,
+            emergencyEngine = emergencyEngine,
+            remoteGate = remoteGate,
+            deviceProfiler = deviceProfiler,
+            auditLog = auditLog,
+        )
     }
 }
 
@@ -2659,3 +2909,918 @@ private class AppPhase1Host(
         )
     }
 }
+
+private fun mapBrainModelEntries(
+    entries: List<ModelManifestEntry>,
+    states: Map<String, BrainModelState>,
+): List<BrainModelEntryUi> {
+    return entries.map { entry ->
+        val state = states[entry.id] ?: BrainModelState.NotDownloaded
+        val displayName = when (entry.id) {
+            "qwen3-0.6b-q4_0" -> "SLM Router (Qwen3-0.6B Q4_0)"
+            "qwen3-1.7b-q4_k_m" -> "Local LLM (Qwen3-1.7B Q4_K_M)"
+            else -> entry.id
+        }
+        val role = when (entry.kind) {
+            "slm-router" -> "Routing only"
+            "local-llm" -> "Offline conversation & summaries"
+            else -> entry.kind
+        }
+        when (state) {
+            BrainModelState.NotDownloaded -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = "Not downloaded",
+                isReady = false,
+                isVerified = false,
+                isResident = false,
+                isBusy = false,
+                progress = null,
+                failureReason = null,
+            )
+            is BrainModelState.Downloading -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = "Downloading...",
+                isReady = false,
+                isVerified = false,
+                isResident = false,
+                isBusy = true,
+                progress = state.progress,
+                failureReason = null,
+            )
+            BrainModelState.Verifying -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = "Verifying SHA-256...",
+                isReady = false,
+                isVerified = false,
+                isResident = false,
+                isBusy = true,
+                progress = null,
+                failureReason = null,
+            )
+            is BrainModelState.Ready -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = when {
+                    state.isResident -> "Loaded in RAM"
+                    state.verified -> "Ready (SHA-256 verified)"
+                    else -> "Ready (unverified)"
+                },
+                isReady = true,
+                isVerified = state.verified,
+                isResident = state.isResident,
+                isBusy = false,
+                progress = 1f,
+                failureReason = null,
+            )
+            is BrainModelState.Failed -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = "Failed",
+                isReady = false,
+                isVerified = false,
+                isResident = false,
+                isBusy = false,
+                progress = null,
+                failureReason = state.reason,
+            )
+        }
+    }
+}
+
+private class AppBrainModelsHost(
+    private val appContext: Context,
+    private val scope: CoroutineScope,
+    private val entries: List<ModelManifestEntry>,
+    private val manager: BrainModelManager,
+    private val deviceProfiler: DeviceProfiler,
+) : BrainModelsHost {
+
+    private val _brainModels = MutableStateFlow(mapBrainModelEntries(entries, manager.modelStates.value))
+    override val brainModels: StateFlow<List<BrainModelEntryUi>> = _brainModels.asStateFlow()
+
+    private val _profileBanner = MutableStateFlow<DeviceProfileBannerUi?>(null)
+    override val profileBanner: StateFlow<DeviceProfileBannerUi?> = _profileBanner.asStateFlow()
+
+    init {
+        val snap = runCatching { deviceProfiler.profile() }.getOrNull()
+        if (snap != null) {
+            _profileBanner.value = DeviceProfileBannerUi(
+                tierLabel = snap.tier.displayName,
+                suggestionText = snap.suggestionDescription,
+                show4GbLagWarning = snap.tier == DeviceHardwareTier.TIER_4GB,
+                storageConstrained = snap.storageConstrained,
+            )
+        }
+        scope.launch {
+            manager.modelStates.collect { states ->
+                _brainModels.value = mapBrainModelEntries(entries, states)
+            }
+        }
+    }
+
+    override fun downloadBrainModel(id: String) {
+        scope.launch(Dispatchers.IO) {
+            manager.downloadModel(id)
+        }
+    }
+
+    override fun importBrainModel(id: String, uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            val stream = runCatching { appContext.contentResolver.openInputStream(uri) }.getOrNull()
+            if (stream != null) {
+                manager.importModelFromStream(id, stream, uri.lastPathSegment ?: "model.gguf")
+            }
+        }
+    }
+
+    override fun deleteBrainModel(id: String) {
+        scope.launch(Dispatchers.IO) {
+            manager.deleteModel(id, confirmed = true)
+        }
+    }
+
+    override fun loadBrainModel(id: String) {
+        scope.launch(Dispatchers.IO) {
+            manager.swapToModel(id)
+        }
+    }
+
+    override fun unloadBrainModels() {
+        scope.launch(Dispatchers.IO) {
+            manager.unloadModel()
+        }
+    }
+}
+
+private class AppOnlineBrainHost(
+    private val scope: CoroutineScope,
+    private val keyVault: OnlineKeyVault,
+    private val preferencesStore: OnlinePreferencesStore,
+    private val circuitBreaker: OnlineCircuitBreaker,
+    private val actionLogStore: OnlineActionLogStore,
+    private val driver: OnlineBrainDriverImpl,
+    private val toolExecutor: ToolExecutor,
+    private val monotonicClockMs: () -> Long,
+) : OnlineBrainHost {
+
+    private val lastTestStatuses = mutableMapOf<OnlineProvider, String>()
+    private var clipboardOfferProvider: OnlineProvider? = null
+    private val _uiState = MutableStateFlow(OnlineBrainUiState())
+    override val uiState: StateFlow<OnlineBrainUiState> = _uiState.asStateFlow()
+
+    init {
+        refresh()
+        scope.launch {
+            driver.metrics.collect { refresh() }
+        }
+    }
+
+    private fun refresh() {
+        val snap = circuitBreaker.snapshot()
+        val caps = toolExecutor.capabilities().associate { it.tool to it.fence }
+        val toolNames = FrozenToolSpec.FROZEN_TOOL_NAMES.toList()
+        val providerCards = OnlineProvider.entries.map { provider ->
+            val avail = snap.providers[provider]
+            val selectedModel = preferencesStore.getSelectedModelId(provider)
+            val allowed = OnlineModelAllowlist.modelsForProvider(provider).map { opt ->
+                OnlineModelOptionUi(
+                    id = opt.id,
+                    displayName = opt.displayName,
+                    supportsStreaming = opt.supportsStreaming,
+                    supportsTools = opt.supportsTools,
+                )
+            }
+            val toolSwitches = toolNames.map { tool ->
+                OnlineToolSwitchUi(
+                    toolName = tool,
+                    fence = caps[tool] ?: FenceLevel.SAFE,
+                    enabled = preferencesStore.isToolSwitchEnabled(provider, tool),
+                )
+            }
+            OnlineProviderCardUi(
+                provider = provider,
+                displayName = when (provider) {
+                    OnlineProvider.GEMINI -> "Google Gemini"
+                    OnlineProvider.OPENROUTER -> "OpenRouter"
+                    OnlineProvider.GROQ -> "Groq"
+                },
+                hasKey = keyVault.hasKey(provider),
+                last4 = keyVault.getLast4(provider),
+                keyRejected = avail?.keyRejected == true,
+                cooldownRemainingSeconds = ((avail?.cooldownRemainingMs ?: 0L) + 999L) / 1000L,
+                selectedModelId = selectedModel,
+                allowedModels = allowed,
+                toolSwitches = toolSwitches,
+                simulateLimitActive = circuitBreaker.isSimulateLimitActive(provider),
+                privacyNote = when (provider) {
+                    OnlineProvider.GEMINI -> "Free tier may train on prompts; never send secrets."
+                    OnlineProvider.OPENROUTER -> "Routes to selected upstream model host; free tier limits apply."
+                    OnlineProvider.GROQ -> "Third-party cloud inference; no sensitive data leaves phone."
+                },
+                lastTestStatus = lastTestStatuses[provider],
+            )
+        }
+        val entries = actionLogStore.getAllEntries().takeLast(50).reversed().map { e ->
+            OnlineActionLogEntryUi(
+                proposalId = e.proposalId,
+                provider = e.provider,
+                tool = e.tool,
+                fence = e.fence,
+                outcome = e.outcome,
+                timestampMs = e.monotonicMs,
+            )
+        }
+        val summary = actionLogStore.getSummaryCounts()
+        val m = driver.metrics.value
+        _uiState.value = OnlineBrainUiState(
+            masterEnabled = preferencesStore.masterEnabled,
+            providers = providerCards,
+            actionLog = entries,
+            totalRefusals = summary.totalRefusals,
+            lastStatusCaptionBn = m.lastStatusCaptionBn,
+            lastAnsweringProvider = m.lastAnsweringProvider,
+            lastFirstTokenMs = m.lastFirstTokenLatencyMs,
+            clipboardClearOfferProvider = clipboardOfferProvider,
+        )
+    }
+
+    override fun setMasterEnabled(enabled: Boolean) {
+        preferencesStore.masterEnabled = enabled
+        refresh()
+    }
+
+    override fun saveKey(provider: OnlineProvider, keyChars: CharArray): Boolean {
+        val ok = keyVault.saveKey(provider, keyChars)
+        keyChars.fill('\u0000')
+        if (ok) {
+            circuitBreaker.clearKeyRejected(provider)
+            lastTestStatuses[provider] = "Saved (untested)"
+            clipboardOfferProvider = provider
+        }
+        refresh()
+        return ok
+    }
+
+    override fun dismissClipboardOffer() {
+        clipboardOfferProvider = null
+        refresh()
+    }
+
+    override fun deleteKey(provider: OnlineProvider) {
+        keyVault.deleteKey(provider)
+        circuitBreaker.clearKeyRejected(provider)
+        lastTestStatuses.remove(provider)
+        refresh()
+    }
+
+    override fun testKey(provider: OnlineProvider) {
+        lastTestStatuses[provider] = "Testing..."
+        refresh()
+        scope.launch(Dispatchers.IO) {
+            val res = driver.testKey(provider)
+            lastTestStatuses[provider] = when (res) {
+                is KeyTestResult.Works -> "Works (${res.latencyMs} ms)"
+                is KeyTestResult.Rejected -> "Rejected (HTTP ${res.httpStatus})"
+                is KeyTestResult.RateLimited -> "Rate limited (retry ${res.retryAfterSeconds ?: 60}s)"
+                is KeyTestResult.NoNetwork -> "No network: ${res.detail}"
+                is KeyTestResult.NoKey -> "No key saved"
+            }
+            refresh()
+        }
+    }
+
+    override fun selectModel(provider: OnlineProvider, modelId: String) {
+        preferencesStore.setSelectedModelId(provider, modelId)
+        refresh()
+    }
+
+    override fun setToolSwitch(provider: OnlineProvider, toolName: String, enabled: Boolean) {
+        preferencesStore.setToolSwitchEnabled(provider, toolName, enabled)
+        refresh()
+    }
+
+    override fun setSimulateLimit(provider: OnlineProvider, active: Boolean) {
+        circuitBreaker.setSimulateLimit(provider, active)
+        refresh()
+    }
+
+    override fun clearActionLog() {
+        actionLogStore.clear(confirmed = true)
+        refresh()
+    }
+}
+
+private class AppOfflineBrainDiagnosticHost(
+    private val scope: CoroutineScope,
+    private val entries: List<ModelManifestEntry>,
+    private val manager: BrainModelManager,
+    private val llamaBridge: RealLlamaEngineBridge,
+    private val deviceProfiler: DeviceProfiler,
+    private val warmSleepPolicy: WarmSleepAndThermalPolicy,
+    private val slmRouter: SlmRouter,
+    private val localLlmEngine: LocalLlmEngine,
+    private val onlineDriver: OnlineBrainDriverImpl,
+    private val journeyLog: InMemoryJourneyLog,
+) : OfflineBrainDiagnosticHost {
+
+    private val _uiState = MutableStateFlow(OfflineBrainDiagnosticUiState())
+    override val uiState: StateFlow<OfflineBrainDiagnosticUiState> = _uiState.asStateFlow()
+
+    private var sampleLog = ""
+    private var benchmarkLog = ""
+    private var nativeExerciseLog = ""
+    private var running = false
+
+    init {
+        refresh()
+        scope.launch { manager.modelStates.collect { refresh() } }
+        scope.launch { localLlmEngine.metrics.collect { refresh() } }
+        scope.launch { slmRouter.recentDecisions.collect { refresh() } }
+        scope.launch { onlineDriver.metrics.collect { refresh() } }
+    }
+
+    override fun refresh() {
+        val snap = runCatching { deviceProfiler.profile() }.getOrNull()
+        val pssMb = llamaBridge.getPssBytes() / (1024L * 1024L)
+        val thermalStep = snap?.let { warmSleepPolicy.updateThermalStatus(it.thermalStatus) }
+        val warmSleep = warmSleepPolicy.evaluateWarmSleepState(isCharging = false, batteryPercent = 80)
+        val llmMetrics = localLlmEngine.metrics.value
+        val onMetrics = onlineDriver.metrics.value
+        val decisions = slmRouter.recentDecisions.value.takeLast(12).reversed().map { d ->
+            RouterDecisionUi(
+                monotonicMs = d.monotonicMs,
+                path = d.path.name,
+                reasonCode = d.reasonCode,
+                inputsSummary = d.inputsSummary,
+            )
+        }
+        val journeyLines = journeyLog.entries.value.takeLast(20).reversed()
+            .map { "${it.monotonicMs}ms · ${it.kind}" }
+
+        _uiState.value = OfflineBrainDiagnosticUiState(
+            tierLabel = snap?.tier?.displayName ?: "Unknown",
+            totalRamMb = (snap?.totalRamBytes ?: 0L) / (1024L * 1024L),
+            availableRamMb = (snap?.availableRamBytes ?: 0L) / (1024L * 1024L),
+            cpuCores = snap?.cpuCores ?: 0,
+            recommendedThreads = snap?.recommendedThreads ?: 0,
+            freeStorageMb = (snap?.freeStorageBytes ?: 0L) / (1024L * 1024L),
+            thermalLabel = "${snap?.thermalStatusLabel ?: "Unknown"} (step ${thermalStep?.step ?: 0})",
+            isThermalProxy = snap?.isThermalProxy ?: false,
+            processPssMb = pssMb,
+            warmSleepState = warmSleep.name,
+            policyConstantsSummary = "idle=${WarmSleepAndThermalPolicy.DEFAULT_IDLE_TIMEOUT_MS / 60000}m · lowBatt=${WarmSleepAndThermalPolicy.DEFAULT_LOW_BATTERY_PERCENT}% · cooldown=${WarmSleepAndThermalPolicy.DEFAULT_RECOVERY_COOLDOWN_MS / 1000}s",
+            models = mapBrainModelEntries(entries, manager.modelStates.value),
+            lastColdLoadMs = llamaBridge.coldLoadTimeMs,
+            recentDecisions = decisions,
+            llmIsGenerating = llmMetrics.isGenerating,
+            llmLastFirstTokenMs = llmMetrics.lastFirstTokenMs,
+            llmLastTps = llmMetrics.lastTokensPerSecond,
+            onlineLastProvider = onMetrics.lastAnsweringProvider?.name ?: "None",
+            onlineLastFirstTokenMs = onMetrics.lastFirstTokenLatencyMs,
+            onlineTotalAnswered = onMetrics.totalTurnsAnswered,
+            onlineTotalFailovers = onMetrics.totalFailovers,
+            sampleOutputLog = sampleLog,
+            benchmarkSummary = benchmarkLog,
+            nativeExerciseResult = nativeExerciseLog,
+            journeySnapshotLines = journeyLines,
+            isRunningTask = running,
+        )
+    }
+
+    override fun loadModel(modelId: String) {
+        scope.launch(Dispatchers.IO) {
+            running = true
+            refresh()
+            manager.swapToModel(modelId)
+            running = false
+            refresh()
+        }
+    }
+
+    override fun unloadModels() {
+        scope.launch(Dispatchers.IO) {
+            manager.unloadModel()
+            refresh()
+        }
+    }
+
+    override fun runSamplePromptSet() {
+        scope.launch(Dispatchers.IO) {
+            running = true
+            refresh()
+            val sb = StringBuilder()
+            val prompts = listOf(
+                "আজকের কাজ গুছিয়ে দাও",
+                "আমি খুব ক্লান্ত লাগছে",
+                "ব্যাটারি কত?",
+            )
+            for ((i, p) in prompts.withIndex()) {
+                val decision = slmRouter.decide(
+                    RouterInputs(
+                        turnId = "diag-sample-$i",
+                        transcript = p,
+                        complexity = if (i == 0) TaskComplexity.SUMMARY else TaskComplexity.CONVERSATION,
+                        internetKnown = null,
+                        batteryPercent = 80,
+                        isCharging = false,
+                        speedNeeded = false,
+                        deviceTierLabel = _uiState.value.tierLabel,
+                        is4GbTier = _uiState.value.tierLabel.startsWith("4"),
+                        slmReady = false,
+                        localLlmReady = llamaBridge.isLoaded(),
+                    ),
+                )
+                sb.append("[$i] route=${decision.path} (${decision.reasonCode})\n")
+            }
+            if (llamaBridge.isLoaded()) {
+                val budget = LocalLlmBudgetPolicy.forTier(
+                    tierLabel = _uiState.value.tierLabel,
+                    thermalStep = warmSleepPolicy.currentStep().step,
+                )
+                val res = localLlmEngine.generate(
+                    turnId = "diag-llm-sample",
+                    segments = listOf(TaggedSegment(SegmentTag.USER, prompts.first())),
+                    budget = budget,
+                    systemPrompt = "Answer briefly in Bengali.",
+                )
+                sb.append("LLM: ").append(
+                    when (res) {
+                        is LocalLlmResult.Answered -> "ok (${res.tokenCount} tok, ${res.firstTokenMs ?: -1}ms)"
+                        is LocalLlmResult.Unavailable -> res.reasonBn
+                        is LocalLlmResult.Failed -> res.reasonBn
+                        is LocalLlmResult.Cancelled -> "cancelled"
+                    },
+                )
+            } else {
+                sb.append("LLM: No local model loaded (native C++ library unavailable if stripped).")
+            }
+            sampleLog = sb.toString().trim()
+            running = false
+            refresh()
+        }
+    }
+
+    override fun runBenchmark() {
+        scope.launch(Dispatchers.IO) {
+            running = true
+            refresh()
+            benchmarkLog = if (!llamaBridge.isLoaded()) {
+                "Unavailable: load a verified GGUF model first (requires native libai-chat.so)."
+            } else {
+                runCatching {
+                    val out = llamaBridge.benchmark(pp = 16, tg = 16, pl = 16, nr = 5)
+                    "5x bench: $out"
+                }.getOrElse { "Benchmark failed: ${it.message}" }
+            }
+            running = false
+            refresh()
+        }
+    }
+
+    override fun exerciseNativeEntry() {
+        scope.launch(Dispatchers.IO) {
+            val st = llamaBridge.state.value
+            val loaded = llamaBridge.isLoaded()
+            nativeExerciseLog = when (st) {
+                is LlamaBridgeState.Error -> "Native bridge error (safe fallback, no crash): ${st.message}"
+                else -> "Native bridge state=${st::class.simpleName}, loaded=$loaded, PSS=${llamaBridge.getPssBytes() / (1024L * 1024L)}MB"
+            }
+            refresh()
+        }
+    }
+
+    override fun formattedDiagnosticLog(): String {
+        val s = _uiState.value
+        return buildString {
+            appendLine("=== Jarvis Offline Brain Diagnostic ===")
+            appendLine("Tier: ${s.tierLabel} | RAM: ${s.availableRamMb}/${s.totalRamMb} MB | Cores: ${s.cpuCores} (threads ${s.recommendedThreads})")
+            appendLine("Free storage: ${s.freeStorageMb} MB | Thermal: ${s.thermalLabel} | PSS: ${s.processPssMb} MB")
+            appendLine("Warm-sleep: ${s.warmSleepState} (${s.policyConstantsSummary})")
+            appendLine("Cold load: ${s.lastColdLoadMs ?: -1} ms")
+            appendLine("Online: provider=${s.onlineLastProvider} firstToken=${s.onlineLastFirstTokenMs ?: -1}ms answered=${s.onlineTotalAnswered} failovers=${s.onlineTotalFailovers}")
+            if (s.benchmarkSummary.isNotBlank()) appendLine("Benchmark: ${s.benchmarkSummary}")
+            if (s.sampleOutputLog.isNotBlank()) appendLine("Sample:\n${s.sampleOutputLog}")
+            if (s.nativeExerciseResult.isNotBlank()) appendLine("Native: ${s.nativeExerciseResult}")
+            appendLine("Recent decisions (${s.recentDecisions.size}):")
+            s.recentDecisions.forEach { appendLine("  ${it.monotonicMs}ms ${it.path} ${it.reasonCode}") }
+        }
+    }
+}
+
+private class AppLayersHost(
+    private val layerGate: SharedPrefsLayerGate,
+) : LayersHost {
+    private val _layers = MutableStateFlow(layerGate.all())
+    override val layers: StateFlow<List<LayerState>> = _layers.asStateFlow()
+
+    override fun setLayerEnabled(id: LayerId, enabled: Boolean) {
+        layerGate.setEnabled(id, enabled)
+        refresh()
+    }
+
+    override fun refresh() {
+        _layers.value = layerGate.all()
+    }
+}
+
+private class AppPermissionWizardHost(
+    private val appContext: Context,
+) : PermissionWizardHost {
+    private val reader = object : WizardSystemStateReader {
+        override fun sdkInt(): Int = Build.VERSION.SDK_INT
+
+        override fun isHuaweiOrHonorDevice(): Boolean {
+            val m = Build.MANUFACTURER.lowercase(Locale.US)
+            return m.contains("huawei") || m.contains("honor")
+        }
+
+        override fun readStatus(stepId: WizardStepId): WizardStepStatus = when (stepId) {
+            WizardStepId.MICROPHONE ->
+                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    WizardStepStatus.GRANTED
+                } else WizardStepStatus.DENIED
+            WizardStepId.NOTIFICATIONS ->
+                if (Build.VERSION.SDK_INT < 33 ||
+                    ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                ) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            WizardStepId.OVERLAY ->
+                if (Settings.canDrawOverlays(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            WizardStepId.EXACT_ALARMS ->
+                if (Build.VERSION.SDK_INT >= 31) {
+                    val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+                    if (am?.canScheduleExactAlarms() == true) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+                } else WizardStepStatus.NOT_NEEDED
+            WizardStepId.DND_ACCESS -> {
+                val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm?.isNotificationPolicyAccessGranted == true) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            }
+            WizardStepId.BATTERY_EXEMPTION -> {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            }
+            WizardStepId.HUAWEI_APP_LAUNCH -> WizardStepStatus.MANUAL_CHECK
+            WizardStepId.USAGE_ACCESS -> WizardStepStatus.MANUAL_CHECK
+            WizardStepId.NOTIFICATION_LISTENER -> {
+                val flat = Settings.Secure.getString(appContext.contentResolver, "enabled_notification_listeners").orEmpty()
+                if (flat.contains(appContext.packageName)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            }
+            WizardStepId.ACCESSIBILITY_SERVICE -> {
+                val flat = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+                if (flat.contains(appContext.packageName)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            }
+            WizardStepId.STORAGE_ACCESS -> WizardStepStatus.NOT_NEEDED
+            WizardStepId.ACTIVITY_RECOGNITION ->
+                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) {
+                    WizardStepStatus.GRANTED
+                } else WizardStepStatus.DENIED
+            WizardStepId.LOCATION_OPTIONAL ->
+                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                    WizardStepStatus.GRANTED
+                } else WizardStepStatus.DENIED
+            WizardStepId.ANDROID_13_RESTRICTED -> WizardStepStatus.NEEDS_RESTRICTED_SETTINGS
+        }
+    }
+
+    private val _steps = MutableStateFlow(buildUi())
+    override val steps: StateFlow<List<WizardStepUi>> = _steps.asStateFlow()
+
+    override fun refresh() {
+        _steps.value = buildUi()
+    }
+
+    override fun openStepSettings(stepId: String) {
+        val id = runCatching { WizardStepId.valueOf(stepId) }.getOrNull() ?: return
+        val pkgUri = Uri.fromParts("package", appContext.packageName, null)
+        val intent = when (id) {
+            WizardStepId.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri)
+            WizardStepId.DND_ACCESS -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+            WizardStepId.BATTERY_EXEMPTION -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            WizardStepId.USAGE_ACCESS -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+            WizardStepId.NOTIFICATION_LISTENER -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            WizardStepId.ACCESSIBILITY_SERVICE -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            WizardStepId.LOCATION_OPTIONAL -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+            WizardStepId.EXACT_ALARMS -> if (Build.VERSION.SDK_INT >= 31) {
+                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, pkgUri)
+            } else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+            else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+        }.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        runCatching { appContext.startActivity(intent) }
+    }
+
+    private fun buildUi(): List<WizardStepUi> = PermissionWizardCatalog.evaluate(reader).map { snap ->
+        WizardStepUi(
+            id = snap.definition.id.name,
+            title = snap.definition.title,
+            plainReason = snap.definition.plainReason,
+            settingsHint = snap.definition.settingsHint,
+            statusLabel = snap.status.name.replace('_', ' '),
+            isGranted = snap.status == WizardStepStatus.GRANTED,
+            actionLabel = snap.actionLabel,
+        )
+    }
+}
+
+private class AppActivityLogHost(
+    private val auditLog: PersistentAuditLog,
+) : ActivityLogHost {
+    private val _entries = MutableStateFlow(auditLog.recent(100))
+    override val entries: StateFlow<List<AuditEntry>> = _entries.asStateFlow()
+
+    override fun refresh(filterKind: AuditKind?) {
+        _entries.value = auditLog.recent(100, filterKind)
+    }
+
+    override fun deleteAllConfirmed() {
+        auditLog.deleteAll(confirmedTap = true)
+        refresh(null)
+    }
+}
+
+private class AppMp3ConsoleHost(
+    private val appContext: Context,
+    private val layerGate: SharedPrefsLayerGate,
+    private val prayerManager: PrayerRoutineManager,
+    private val organizerEngine: FileOrganizerEngine,
+    private val notificationHub: NotificationHub,
+    private val screenGuard: ScreenControlGuard,
+    private val ledgerEngine: LedgerHealthLocationEngine,
+    private val memoryManager: MemoryManager,
+    private val proactiveEngine: ProactiveEngine,
+    private val phoneDoctor: PhoneDoctor,
+    private val paperEngine: PaperReaderEngine,
+    private val companionBehavior: CompanionBehavior,
+    private val emergencyEngine: EmergencySafetyEngine,
+    private val remoteGate: RemoteControlGate,
+    private val deviceProfiler: DeviceProfiler,
+    private val auditLog: PersistentAuditLog,
+) : Mp3ConsoleHost {
+    private val _cards = MutableStateFlow<List<LayerConsoleCardUi>>(emptyList())
+    override val cards: StateFlow<List<LayerConsoleCardUi>> = _cards.asStateFlow()
+
+    private val _feedback = MutableStateFlow<String?>(null)
+    override val feedbackBanner: StateFlow<String?> = _feedback.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    override fun refresh() {
+        val prayerToday = PrayerTimeCalculator.calculateDay(
+            date = LocalDate.now(),
+            latitude = 23.8103,
+            longitude = 90.4125,
+            timezoneOffsetHours = 6.0,
+        )
+        val (nextP, nextT) = PrayerTimeCalculator.nextPrayer(prayerToday, LocalTime.now())
+        val canExact = Build.VERSION.SDK_INT < 31 ||
+            ((appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)?.canScheduleExactAlarms() == true)
+        val freeMb = appContext.filesDir.freeSpace / (1024L * 1024L)
+        val totalMb = appContext.filesDir.totalSpace / (1024L * 1024L)
+        val profile = deviceProfiler.profile()
+        val pssMb = android.os.Debug.getPss() / 1024L
+        val doctorReport = phoneDoctor.diagnose(
+            PhoneDoctorMetrics(
+                freeStorageBytes = profile.freeStorageBytes,
+                totalStorageBytes = appContext.filesDir.totalSpace,
+                jarvisRamMb = pssMb,
+                jarvisBatteryPctEstimate = 0.0,
+                jarvisDataKb = 0L,
+                duplicateBytes = 0L,
+                unusedAppCount = 0,
+                sensitivePermissionApps = 0,
+                backgroundKillCount = 0,
+            ),
+        )
+
+        fun card(
+            id: LayerId,
+            title: String,
+            subtitle: String,
+            statusSummary: String,
+            detailLines: List<String>,
+            primary: String? = null,
+            secondary: String? = null,
+            danger: String? = null,
+        ): LayerConsoleCardUi {
+            val st = layerGate.state(id)
+            return LayerConsoleCardUi(
+                id = id,
+                title = title,
+                subtitle = subtitle,
+                enabled = st.enabled,
+                available = st.available,
+                unavailableReason = st.unavailableReason,
+                statusSummary = statusSummary,
+                detailLines = detailLines,
+                primaryActionLabel = primary,
+                secondaryActionLabel = secondary,
+                dangerActionLabel = danger,
+            )
+        }
+
+        _cards.value = listOf(
+            card(
+                LayerId.PRAYER,
+                "Prayer & Focus",
+                "Offline Karachi/Hanafi calculation, qaza, and failsafe focus lock",
+                "Next: ${nextP.name} at $nextT · ${prayerToday.hijriDate.day} ${prayerToday.hijriDate.monthName} (approx.)",
+                listOf(
+                    prayerManager.reminderScheduleNote(canExact),
+                    "Check times against your local mosque; use minute offsets as needed.",
+                    "Focus active: ${prayerManager.currentFocusState().active}",
+                ),
+                primary = "Start 25m Focus",
+                secondary = "End Focus",
+            ),
+            card(
+                LayerId.ORGANIZER,
+                "Organizer & Recycle Bin",
+                "Copy-verify-delete moves, SHA-256 duplicates, 30-day recycle bin",
+                "Free: $freeMb MB / $totalMb MB · Bin items: ${organizerEngine.listRecycleBin().size}",
+                listOf("Scoped storage restricts direct scans to app storage and user-picked folders."),
+                primary = "Prune Expired",
+            ),
+            card(
+                LayerId.NOTIFICATIONS,
+                "Notifications & Scam Shield",
+                "Empty default allowlist, OTP redaction, fenced standing reply rules",
+                "Allowed apps: ${notificationHub.getAllowedPackages().size} · Rules: ${notificationHub.listRules().size}",
+                listOf("Scam warnings: ${notificationHub.scamMetrics().first} (false: ${notificationHub.scamMetrics().second})"),
+            ),
+            card(
+                LayerId.SCREEN_CONTROL,
+                "Guarded Screen Control",
+                "Hard blocklist (banking/passwords), OTP stop, 12-step budget",
+                "Allowed apps: ${screenGuard.allowedList().size} · Stopped: ${screenGuard.emergencyStopped}",
+                listOf("Banking, payment, authenticator, and Settings apps are permanently blocked."),
+                danger = "Emergency Stop",
+            ),
+            card(
+                LayerId.LEDGER,
+                "Life Ledger & Promises",
+                "On-phone verified totals and owner-confirmed promise keeper",
+                ledgerEngine.expenseSummaryBn(),
+                listOf("Pending promises: ${ledgerEngine.pendingPromiseList().size} · Confirmed: ${ledgerEngine.confirmedPromises().size}"),
+                danger = "Delete All",
+            ),
+            card(
+                LayerId.HEALTH,
+                "Offline Health",
+                "Step/cadence classification; distance and sleep labeled estimates",
+                "Hardware step sensors active only when enabled.",
+                listOf("No vendor health app dependency. No medical claims."),
+            ),
+            card(
+                LayerId.LOCATION,
+                "Private Places",
+                "Separate switch (default OFF), private-place zero-recording",
+                "Enabled: ${ledgerEngine.isLocationEnabled()} · Visits stored: ${ledgerEngine.storedVisitCount()}",
+                listOf("Raw coordinates never leave this phone."),
+                primary = "Pause",
+                danger = "Delete All",
+            ),
+            card(
+                LayerId.MEMORY,
+                "Context & Memory",
+                "Short-term slots, OTP refusal, verified forget",
+                "Saved items: ${memoryManager.listMemory().size}",
+                listOf("Memory never widens a tool safety fence."),
+            ),
+            card(
+                LayerId.PROACTIVE,
+                "Routines & Travel Alerts",
+                "Learned proposals after >= 7 days, max 1/week",
+                "Data span: ${proactiveEngine.dataSpanDays()} days · Proposals: ${proactiveEngine.proposals().size}",
+                listOf("Offline travel alerts use historical average ('usually'), never live traffic."),
+            ),
+            card(
+                LayerId.PHONE_DOCTOR,
+                "Phone Doctor",
+                "Rule-based diagnostics with Android 10 honest limits",
+                doctorReport.jarvisCostLine,
+                doctorReport.honestLimits,
+                primary = "Run Check",
+            ),
+            card(
+                LayerId.PAPER_READER,
+                "Paper Reader (OCR)",
+                "No OCR dependency installed in Mega Packet 3",
+                paperEngine.statusLine(),
+                listOf(paperEngine.languageStatusLine(), "Supplied/shared text summarization remains available offline."),
+                primary = "Test Image Read",
+            ),
+            card(
+                LayerId.COMPANION_CHECKIN,
+                "Companion Check-ins",
+                "Offline local-LLM phrasing only; zero templates or online calls",
+                "Nudges sent today: ${companionBehavior.weeklyNudgeCount()} · LLM calls: ${companionBehavior.llmInvocations}",
+                listOf("Annoyance gate runs before invoking any model."),
+            ),
+            card(
+                LayerId.EMERGENCY_THEFT,
+                "Emergency & Theft Guard",
+                "Masked backup contact, test-first arming, multi-signal scoring",
+                "Backup: ${emergencyEngine.maskedBackupDisplay()} · Armed: ${emergencyEngine.isRealContactArmed()}",
+                listOf(EmergencySafetyEngine.LIMITS_NOTE, "Offline queue: ${emergencyEngine.pendingOfflineCount()}"),
+            ),
+            card(
+                LayerId.EMERGENCY_DANGER,
+                "Danger Detection",
+                "Locked until 10-session phone jogging test passes",
+                emergencyEngine.dangerGateStatus().second ?: "Jogging test passed",
+                listOf("Single signal never contacts outside."),
+            ),
+            card(
+                LayerId.REMOTE_CONTROL,
+                "Remote Control",
+                "Requires 2FA authenticated backend",
+                remoteGate.availability().second ?: "Available",
+                listOf("Default OFF. Allowlist-only with nonce, expiry, replay guard, and kill switch."),
+                danger = "Kill Switch",
+            ),
+        )
+    }
+
+    override fun runAction(layerId: LayerId, actionSlot: String) {
+        when (layerId to actionSlot) {
+            LayerId.PRAYER to "primary" -> {
+                prayerManager.startFocus("Study Focus", 25)
+                _feedback.value = "Focus lock started for 25 minutes (Settings & emergency stay unblocked)."
+            }
+            LayerId.PRAYER to "secondary" -> {
+                prayerManager.endFocus("manual_console")
+                _feedback.value = "Focus lock released."
+            }
+            LayerId.ORGANIZER to "primary" -> {
+                val pruned = organizerEngine.pruneExpired()
+                _feedback.value = "Pruned $pruned expired recycle bin items."
+            }
+            LayerId.SCREEN_CONTROL to "danger" -> {
+                screenGuard.triggerEmergencyStop("console_red_tap")
+                _feedback.value = "Screen control emergency stop engaged."
+            }
+            LayerId.LEDGER to "danger" -> {
+                val removed = ledgerEngine.deleteAllLedger(confirmedTap = true)
+                _feedback.value = "Deleted $removed ledger items after RED tap confirmation."
+            }
+            LayerId.LOCATION to "primary" -> {
+                ledgerEngine.pauseLocation()
+                _feedback.value = "Location history paused."
+            }
+            LayerId.LOCATION to "danger" -> {
+                val removed = ledgerEngine.deleteAllLocation(confirmedTap = true)
+                _feedback.value = "Deleted $removed location visits after RED tap confirmation."
+            }
+            LayerId.PHONE_DOCTOR to "primary" -> {
+                _feedback.value = "Phone Doctor check refreshed with current storage and process stats."
+            }
+            LayerId.PAPER_READER to "primary" -> {
+                val res = paperEngine.read(PaperIntakeItem("probe", isImage = true))
+                _feedback.value = "Result: $res"
+            }
+            LayerId.REMOTE_CONTROL to "danger" -> {
+                remoteGate.engageKillSwitch()
+                _feedback.value = "Remote control kill switch engaged."
+            }
+        }
+        auditLog.record(
+            AuditEntry(
+                id = "con-${System.currentTimeMillis()}-${layerId.name}",
+                timeEpochMs = System.currentTimeMillis(),
+                kind = AuditKind.TOOL_ACTION,
+                source = "console:${layerId.name}",
+                summaryCode = actionSlot.uppercase(),
+                outcome = "OK",
+            ),
+        )
+        refresh()
+    }
+
+    override fun dismissFeedback() {
+        _feedback.value = null
+    }
+}
+

@@ -40,6 +40,7 @@ enum class DiagnosticScreenId {
     ORB_SPIKE,
     WAKE_MEASURE,
     PHASE1_DIAGNOSTIC,
+    OFFLINE_BRAIN_DIAGNOSTIC,
 }
 
 data class DiagnosticHubEntry(
@@ -69,6 +70,11 @@ object DiagnosticsHubCatalog {
             id = DiagnosticScreenId.PHASE1_DIAGNOSTIC,
             title = "Phase 1 Diagnostic",
             testTag = "hub_phase1_diagnostic_button",
+        ),
+        DiagnosticHubEntry(
+            id = DiagnosticScreenId.OFFLINE_BRAIN_DIAGNOSTIC,
+            title = "Offline Brain Diagnostic",
+            testTag = "hub_offline_brain_diag_button",
         ),
     )
 }
@@ -138,12 +144,14 @@ fun DiagnosticsHubScreen(
                     DiagnosticScreenId.ORB_SPIKE -> R.string.action_orb
                     DiagnosticScreenId.WAKE_MEASURE -> R.string.action_wake_measure
                     DiagnosticScreenId.PHASE1_DIAGNOSTIC -> R.string.action_phase1_diagnostic
+                    DiagnosticScreenId.OFFLINE_BRAIN_DIAGNOSTIC -> R.string.offline_brain_diag_title
                 }
                 val descRes = when (entry.id) {
                     DiagnosticScreenId.SPEECH_SPIKE -> R.string.diagnostics_desc_speech_spike
                     DiagnosticScreenId.ORB_SPIKE -> R.string.diagnostics_desc_orb_spike
                     DiagnosticScreenId.WAKE_MEASURE -> R.string.diagnostics_desc_wake_measure
                     DiagnosticScreenId.PHASE1_DIAGNOSTIC -> R.string.diagnostics_desc_phase1
+                    DiagnosticScreenId.OFFLINE_BRAIN_DIAGNOSTIC -> R.string.diagnostics_desc_offline_brain
                 }
                 Surface(
                     modifier = Modifier

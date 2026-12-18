@@ -84,6 +84,10 @@ class AudioPipeline(
     private val _effectsStatus = MutableStateFlow(AudioEffectsStatus())
     val effectsStatus: StateFlow<AudioEffectsStatus> = _effectsStatus.asStateFlow()
 
+    /** Latest-only >=50 Hz mic envelope stream for the orb; never logged and never floods eventBus. */
+    private val _highRateVoiceLevel = MutableStateFlow(0f)
+    val highRateVoiceLevel: StateFlow<Float> = _highRateVoiceLevel.asStateFlow()
+
     fun attachToBus(): AutoCloseable = eventBus.subscribe(::onEnvelope)
 
     fun onEnvelope(envelope: BusEnvelope) {
@@ -261,6 +265,7 @@ class AudioPipeline(
         synchronized(ringLock) {
             ringBuffer.clear()
         }
+        _highRateVoiceLevel.value = 0f
         synchronized(voiceLevelLock) {
             eventBus.publish(JarvisEvent.VoiceLevelChanged(0f), turnId = stoppedTurnId)
         }
@@ -454,11 +459,15 @@ class AudioPipeline(
             )
         }
 
+        val frameLevel = computeRmsNormalized(samples)
+        if (activeVoiceEpoch == expectedEpoch) {
+            _highRateVoiceLevel.value = frameLevel
+        }
+
         if (shouldPublishVoiceLevel) {
-            val level = computeRmsNormalized(samples)
             synchronized(voiceLevelLock) {
                 if (activeVoiceEpoch == expectedEpoch) {
-                    eventBus.publish(JarvisEvent.VoiceLevelChanged(level), turnId = turnId)
+                    eventBus.publish(JarvisEvent.VoiceLevelChanged(frameLevel), turnId = turnId)
                 }
             }
         }
@@ -491,6 +500,7 @@ class AudioPipeline(
         synchronized(ringLock) {
             ringBuffer.clear()
         }
+        _highRateVoiceLevel.value = 0f
         synchronized(voiceLevelLock) {
             eventBus.publish(JarvisEvent.VoiceLevelChanged(0f), turnId = turnId)
         }

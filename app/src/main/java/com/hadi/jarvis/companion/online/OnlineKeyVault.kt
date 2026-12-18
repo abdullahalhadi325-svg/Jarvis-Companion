@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Base64
+import java.util.Base64
 import com.hadi.jarvis.companion.core.OnlineProvider
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
@@ -99,8 +99,8 @@ class OnlineKeyVault(
 
         return try {
             val (iv, ciphertext) = cipherEngine.encrypt(alias, plaintextBytes)
-            val ivBase64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-            val ctBase64 = Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+            val ivBase64 = Base64.getEncoder().encodeToString(iv)
+            val ctBase64 = Base64.getEncoder().encodeToString(ciphertext)
 
             preferences.edit()
                 .putString(prefKeyIv(provider), ivBase64)
@@ -144,12 +144,12 @@ class OnlineKeyVault(
         val ctBase64 = preferences.getString(prefKeyCiphertext(provider), null) ?: return null
 
         val iv = try {
-            Base64.decode(ivBase64, Base64.NO_WRAP)
+            Base64.getDecoder().decode(ivBase64)
         } catch (_: Throwable) {
             return null
         }
         val ct = try {
-            Base64.decode(ctBase64, Base64.NO_WRAP)
+            Base64.getDecoder().decode(ctBase64)
         } catch (_: Throwable) {
             return null
         }

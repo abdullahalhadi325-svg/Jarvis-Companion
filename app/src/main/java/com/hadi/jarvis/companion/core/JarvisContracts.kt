@@ -258,3 +258,68 @@ enum class FenceLevel {
     CONFIRM,
     RED,
 }
+
+// --- Mega Packet 3 (L3.0) Core Extension ---
+
+enum class LayerId {
+    PRAYER,
+    ORGANIZER,
+    NOTIFICATIONS,
+    SCREEN_CONTROL,
+    LEDGER,
+    HEALTH,
+    LOCATION,
+    MEMORY,
+    PROACTIVE,
+    PHONE_DOCTOR,
+    PAPER_READER,
+    COMPANION_CHECKIN,
+    EMERGENCY_THEFT,
+    EMERGENCY_DANGER,
+    REMOTE_CONTROL,
+}
+
+data class LayerState(
+    val id: LayerId,
+    val enabled: Boolean,
+    val available: Boolean,
+    val unavailableReason: String?,
+)
+
+interface LayerGate {
+    fun state(id: LayerId): LayerState
+    fun setEnabled(id: LayerId, enabled: Boolean)
+    fun all(): List<LayerState>
+}
+
+enum class AuditKind {
+    LAYER_CHANGE,
+    TOOL_ACTION,
+    REPLY_SENT,
+    REPLY_HELD,
+    REPLY_BLOCKED,
+    SCREEN_STEP,
+    RECYCLE_OP,
+    VAULT_DELETE,
+    PRIVACY_PAUSE,
+    EMERGENCY_EVENT,
+    REMOTE_REFUSED,
+    CHECKIN_SKIPPED,
+    CHECKIN_SENT,
+}
+
+data class AuditEntry(
+    val id: String,
+    val timeEpochMs: Long,
+    val kind: AuditKind,
+    val source: String,
+    val summaryCode: String,
+    val outcome: String,
+)
+
+interface AuditLog {
+    fun record(entry: AuditEntry)
+    fun recent(limit: Int, kind: AuditKind? = null): List<AuditEntry>
+    fun deleteAll(confirmedTap: Boolean)
+}
+

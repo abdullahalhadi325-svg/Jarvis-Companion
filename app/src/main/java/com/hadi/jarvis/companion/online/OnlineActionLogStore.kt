@@ -7,8 +7,7 @@ import com.hadi.jarvis.companion.core.OnlineActionLogEntry
 import com.hadi.jarvis.companion.core.OnlineActionLogSink
 import com.hadi.jarvis.companion.core.OnlineProvider
 import com.hadi.jarvis.companion.core.ReceiptOutcome
-import org.json.JSONArray
-import org.json.JSONObject
+import com.hadi.jarvis.companion.core.SimpleJson
 
 data class OnlineLogSummary(
     val totalEntries: Int,
@@ -20,24 +19,27 @@ data class OnlineLogSummary(
 
 class OnlineActionLogStore(
     private val preferences: SharedPreferences,
-    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
 ) : OnlineActionLogSink {
 
-    constructor(context: Context, clock: () -> Long = { System.currentTimeMillis() }) :
-        this(context.getSharedPreferences("jarvis_online_action_log", Context.MODE_PRIVATE), clock)
+    constructor(context: Context, wallClockMs: () -> Long = { System.currentTimeMillis() }) :
+        this(context.getSharedPreferences("jarvis_online_action_log", Context.MODE_PRIVATE), wallClockMs)
+
+    private data class StoredEntry(
+        val entry: OnlineActionLogEntry,
+        val wallEpochMs: Long,
+    )
 
     private val lock = Any()
 
     override fun record(entry: OnlineActionLogEntry) {
         synchronized(lock) {
-            val list = readEntriesLocked()
-            list += entry
+            val nowWall = wallClockMs()
+            val list = readStoredEntriesLocked()
+            list += StoredEntry(entry = entry, wallEpochMs = nowWall)
 
-            // Prune entries older than 30 days
-            val cutoff = clock() - RETENTION_MS
-            val prunedTime = list.filter { it.monotonicMs >= cutoff || it.monotonicMs < 0 }
-
-            // Cap at 500 entries (keep most recent)
+            val cutoff = nowWall - RETENTION_MS
+            val prunedTime = list.filter { it.wallEpochMs >= cutoff }
             val finalEntries = if (prunedTime.size > MAX_ENTRIES) {
                 prunedTime.takeLast(MAX_ENTRIES)
             } else {
@@ -50,7 +52,18 @@ class OnlineActionLogStore(
 
     fun getAllEntries(): List<OnlineActionLogEntry> {
         synchronized(lock) {
-            return readEntriesLocked()
+            return readStoredEntriesLocked().map { it.entry }
+        }
+    }
+
+    fun pruneExpired() {
+        synchronized(lock) {
+            val cutoff = wallClockMs() - RETENTION_MS
+            val list = readStoredEntriesLocked()
+            val kept = list.filter { it.wallEpochMs >= cutoff }
+            if (kept.size != list.size) {
+                writeEntriesLocked(kept)
+            }
         }
     }
 
@@ -86,41 +99,50 @@ class OnlineActionLogStore(
         )
     }
 
-    private fun readEntriesLocked(): MutableList<OnlineActionLogEntry> {
+    private fun readStoredEntriesLocked(): MutableList<StoredEntry> {
         val raw = preferences.getString(KEY_ENTRIES, null) ?: return mutableListOf()
-        val result = mutableListOf<OnlineActionLogEntry>()
+        val result = mutableListOf<StoredEntry>()
+        val fallbackWall = wallClockMs()
         try {
-            val array = JSONArray(raw)
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                result += OnlineActionLogEntry(
-                    proposalId = obj.getString("id"),
-                    provider = OnlineProvider.valueOf(obj.getString("prv")),
-                    tool = obj.getString("tool"),
-                    fence = FenceLevel.valueOf(obj.getString("fnc")),
-                    outcome = ReceiptOutcome.valueOf(obj.getString("out")),
-                    monotonicMs = obj.getLong("time"),
+            val array = SimpleJson.parseArray(raw) ?: return result
+            for (item in array) {
+                val obj = item as? Map<*, *> ?: continue
+                val id = obj["id"] as? String ?: continue
+                val prv = obj["prv"] as? String ?: continue
+                val tool = obj["tool"] as? String ?: continue
+                val fnc = obj["fnc"] as? String ?: continue
+                val out = obj["out"] as? String ?: continue
+                val time = (obj["time"] as? Number)?.toLong() ?: continue
+                val wall = (obj["wall"] as? Number)?.toLong() ?: fallbackWall
+                val entry = OnlineActionLogEntry(
+                    proposalId = id,
+                    provider = OnlineProvider.valueOf(prv),
+                    tool = tool,
+                    fence = FenceLevel.valueOf(fnc),
+                    outcome = ReceiptOutcome.valueOf(out),
+                    monotonicMs = time,
                 )
+                result += StoredEntry(entry = entry, wallEpochMs = wall)
             }
         } catch (_: Throwable) {
         }
         return result
     }
 
-    private fun writeEntriesLocked(entries: List<OnlineActionLogEntry>) {
-        val array = JSONArray()
-        for (e in entries) {
-            val obj = JSONObject().apply {
-                put("id", e.proposalId)
-                put("prv", e.provider.name)
-                put("tool", e.tool)
-                put("fnc", e.fence.name)
-                put("out", e.outcome.name)
-                put("time", e.monotonicMs)
-            }
-            array.put(obj)
+    private fun writeEntriesLocked(entries: List<StoredEntry>) {
+        val list = entries.map { stored ->
+            val e = stored.entry
+            linkedMapOf(
+                "id" to e.proposalId,
+                "prv" to e.provider.name,
+                "tool" to e.tool,
+                "fnc" to e.fence.name,
+                "out" to e.outcome.name,
+                "time" to e.monotonicMs,
+                "wall" to stored.wallEpochMs,
+            )
         }
-        preferences.edit().putString(KEY_ENTRIES, array.toString()).apply()
+        preferences.edit().putString(KEY_ENTRIES, SimpleJson.stringify(list)).apply()
     }
 
     companion object {

@@ -39,6 +39,7 @@ import kotlinx.coroutines.withContext
 
 internal class SherpaSpeechEngine(
     private val nanoTimeSource: () -> Long = { System.nanoTime() },
+    private val onTtsLevel: (Float) -> Unit = {},
 ) : SpeechSpikeEngine {
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -768,6 +769,13 @@ internal class SherpaSpeechEngine(
                         val latencyMs = (nanoTimeSource() - tapStartNanos) / 1_000_000.0
                         onEvent(TtsEngineEvent.FirstAudioOutput(latencyMs, sampleRate))
                     }
+                    var sumSq = 0.0
+                    for (sample in chunk) {
+                        val s = sample.toDouble()
+                        sumSq += s * s
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / chunk.size.toDouble()).toFloat()
+                    onTtsLevel((rms * 3.2f).coerceIn(0f, 1f))
                     audioTrack?.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
                     totalSamples += chunk.size
                 }
@@ -787,6 +795,7 @@ internal class SherpaSpeechEngine(
         } catch (t: Throwable) {
             onEvent(TtsEngineEvent.Failed(t.message ?: t::class.java.simpleName))
         } finally {
+            onTtsLevel(0f)
             activeAudioTrack = null
             runCatching { audioTrack?.stop() }
             runCatching { audioTrack?.release() }

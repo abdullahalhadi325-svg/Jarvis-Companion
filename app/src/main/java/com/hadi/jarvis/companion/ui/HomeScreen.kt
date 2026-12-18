@@ -93,6 +93,7 @@ fun HomeScreen(
     onConfirmationCancel: (String) -> Unit,
     onModelsClick: () -> Unit,
     onDiagnosticsClick: () -> Unit,
+    onSettingsClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -102,6 +103,7 @@ fun HomeScreen(
         appTitle = stringResource(R.string.app_name),
         modelsAction = stringResource(R.string.action_models),
         diagnosticsAction = stringResource(R.string.action_diagnostics),
+        settingsAction = stringResource(R.string.action_settings),
         talkAction = stringResource(R.string.action_talk),
         stopAction = stringResource(R.string.action_stop),
         commandHint = stringResource(R.string.hint_type_command),
@@ -255,13 +257,26 @@ fun HomeScreen(
                     }
                     TextButton(
                         onClick = onDiagnosticsClick,
-                        contentPadding = PaddingValues(horizontal = JarvisSpacing.sm),
+                        contentPadding = PaddingValues(horizontal = JarvisSpacing.xs),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("home_diagnostics_button"),
                     ) {
                         Text(
                             text = templates.diagnosticsAction,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(
+                        onClick = onSettingsClick,
+                        contentPadding = PaddingValues(horizontal = JarvisSpacing.xs),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("home_settings_button"),
+                    ) {
+                        Text(
+                            text = templates.settingsAction,
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

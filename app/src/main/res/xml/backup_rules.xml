@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="jarvis_online_vault.xml" />
+    <exclude domain="sharedpref" path="jarvis_online_prefs.xml" />
+    <exclude domain="sharedpref" path="jarvis_online_action_log.xml" />
+    <exclude domain="sharedpref" path="jarvis_vault_store.xml" />
+    <exclude domain="sharedpref" path="jarvis_audit_log.xml" />
+    <exclude domain="sharedpref" path="jarvis_layer_gates.xml" />
+    <exclude domain="file" path="vault/" />
+</full-backup-content>

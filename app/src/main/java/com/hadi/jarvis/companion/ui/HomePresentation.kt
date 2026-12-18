@@ -44,6 +44,7 @@ data class HomeTextTemplates(
     val appTitle: String = "Jarvis Companion",
     val modelsAction: String = "Models",
     val diagnosticsAction: String = "Diagnostics",
+    val settingsAction: String = "Settings",
     val talkAction: String = "Talk",
     val stopAction: String = "Stop",
     val commandHint: String = "Type a command",

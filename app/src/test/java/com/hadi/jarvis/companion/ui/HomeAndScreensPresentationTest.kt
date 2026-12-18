@@ -289,7 +289,7 @@ class HomeAndScreensPresentationTest {
     }
 
     @Test
-    fun `diagnostics hub catalog contains exactly the 4 existing diagnostic screens`() {
+    fun `diagnostics hub catalog contains the 5 diagnostic screens including Offline Brain`() {
         val ids = DiagnosticsHubCatalog.entries.map { it.id }.toSet()
         assertEquals(
             setOf(
@@ -297,12 +297,13 @@ class HomeAndScreensPresentationTest {
                 DiagnosticScreenId.ORB_SPIKE,
                 DiagnosticScreenId.WAKE_MEASURE,
                 DiagnosticScreenId.PHASE1_DIAGNOSTIC,
+                DiagnosticScreenId.OFFLINE_BRAIN_DIAGNOSTIC,
             ),
             ids,
         )
-        assertEquals(4, DiagnosticsHubCatalog.entries.size)
+        assertEquals(5, DiagnosticsHubCatalog.entries.size)
         assertEquals(
-            listOf("Speech Spike", "Orb Spike", "Wake Measure", "Phase 1 Diagnostic"),
+            listOf("Speech Spike", "Orb Spike", "Wake Measure", "Phase 1 Diagnostic", "Offline Brain Diagnostic"),
             DiagnosticsHubCatalog.entries.map { it.title },
         )
     }

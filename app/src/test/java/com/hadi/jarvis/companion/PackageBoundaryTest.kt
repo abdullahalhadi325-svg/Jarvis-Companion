@@ -28,6 +28,14 @@ class PackageBoundaryTest {
         "document",
         "diagnostics",
         "sync",
+        "wizard",
+        "vault",
+        "prayer",
+        "organizer",
+        "notify",
+        "screen",
+        "doctor",
+        "emergency",
     )
 
     // Explicit internal dependency allowlist:
