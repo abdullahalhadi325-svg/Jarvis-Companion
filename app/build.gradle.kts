@@ -27,7 +27,7 @@ val hasReleaseSigning = listOf(
 
 android {
   namespace = "com.hadi.jarvis.companion"
-  compileSdk = 34
+  compileSdk = 36
 
   defaultConfig {
     applicationId = "com.hadi.jarvis.companion"
@@ -253,6 +253,7 @@ tasks.named("preBuild") {
 }
 
 dependencies {
+  implementation(project(":llama-lib"))
   implementation(files("libs/sherpa-onnx-v1.13.8.aar"))
   implementation(libs.commons.compress)
   implementation(platform(libs.androidx.compose.bom))

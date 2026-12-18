@@ -21,9 +21,6 @@ class ToolFenceGate {
     fun evaluate(definition: ToolDefinition): FenceDecision = when (definition.fence) {
         FenceLevel.SAFE -> FenceDecision.ExecuteDirectly(FenceLevel.SAFE)
         FenceLevel.CONFIRM -> FenceDecision.RequireConfirmation(FenceLevel.CONFIRM)
-        FenceLevel.RED -> FenceDecision.DenyRedTool(
-            fence = FenceLevel.RED,
-            reasonBn = "উচ্চ-ঝুঁকির কাজ (${definition.name}) এই ধাপে অনুমতি ছাড়া বা স্বয়ংক্রিয়ভাবে চালানো নিষিদ্ধ।",
-        )
+        FenceLevel.RED -> FenceDecision.RequireConfirmation(FenceLevel.RED)
     }
 }

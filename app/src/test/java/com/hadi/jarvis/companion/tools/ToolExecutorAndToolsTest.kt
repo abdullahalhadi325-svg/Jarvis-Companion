@@ -10,6 +10,8 @@ import com.hadi.jarvis.companion.core.ConfirmationMethod
 import com.hadi.jarvis.companion.core.DenialReason
 import com.hadi.jarvis.companion.core.FenceLevel
 import com.hadi.jarvis.companion.core.JarvisEvent
+import com.hadi.jarvis.companion.core.OnlineProvider
+import com.hadi.jarvis.companion.core.ProposalOrigin
 import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.core.ReceiptOutcome
 import com.hadi.jarvis.companion.core.ToolProposal
@@ -40,6 +42,16 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ToolExecutorAndToolsTest {
+
+    private fun testProposal(
+        id: String,
+        tool: String,
+        params: Map<String, String> = emptyMap(),
+        reason: String = "r",
+        source: ProposalSource = ProposalSource.L0,
+        onlineProvider: OnlineProvider? = if (source == ProposalSource.ONLINE) OnlineProvider.GEMINI else null,
+        origin: ProposalOrigin = ProposalOrigin.USER_INSTRUCTION,
+    ): ToolProposal = testProposal(id, tool, params, reason, source, onlineProvider, origin)
 
     private class FakePhoneAdapter : PhoneServiceAdapter {
         var wallClock = WallClockReading(2026, 12, 18, DayOfWeek.FRIDAY, 9, 5)

@@ -1,5 +1,8 @@
 package com.hadi.jarvis.companion.tools
 
+import com.hadi.jarvis.companion.core.FenceLevel
+import com.hadi.jarvis.companion.core.ProposalOrigin
+import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.core.ToolProposal
 
 sealed class ValidationResult {
@@ -70,6 +73,8 @@ class ToolValidator(
     fun validate(
         proposal: ToolProposal,
         alreadyProcessed: Boolean,
+        turnHasExternalSegments: Boolean = false,
+        userDerivedIntentTool: String? = null,
     ): ValidationResult {
         val redacted = ToolParamRedactor.redact(proposal.tool, proposal.params)
 
@@ -87,11 +92,44 @@ class ToolValidator(
             )
         }
 
+        if (proposal.source == ProposalSource.ONLINE && proposal.onlineProvider == null) {
+            return ValidationResult.Invalid(
+                reasonBn = "অনলাইন উৎসের জন্য প্রোভাইডার আবশ্যক।",
+                redactedParams = redacted,
+            )
+        }
+        if (proposal.source != ProposalSource.ONLINE && proposal.onlineProvider != null) {
+            return ValidationResult.Invalid(
+                reasonBn = "স্থানীয় কমান্ডে অনলাইন প্রোভাইডার থাকা গ্রহণযোগ্য নয়।",
+                redactedParams = redacted,
+            )
+        }
+
+        if (proposal.origin == ProposalOrigin.EXTERNAL_CONTENT) {
+            return ValidationResult.Invalid(
+                reasonBn = "বাইরের বার্তা বা তথ্যের নির্দেশ সরাসরি চালানো নিষিদ্ধ; ব্যবহারকারীর নিজস্ব নির্দেশ আবশ্যক।",
+                redactedParams = redacted,
+            )
+        }
+
         val definition = registry.find(proposal.tool)
             ?: return ValidationResult.Invalid(
                 reasonBn = "অজানা বা অনুমোদিত নয় এমন কমান্ড (${proposal.tool}) প্রত্যাখ্যান করা হয়েছে।",
                 redactedParams = redacted,
             )
+
+        val effectiveFence = if (isRedCategory(definition.name)) FenceLevel.RED else definition.fence
+
+        if (turnHasExternalSegments && (effectiveFence == FenceLevel.CONFIRM || effectiveFence == FenceLevel.RED)) {
+            val matchesIntent = userDerivedIntentTool != null &&
+                userDerivedIntentTool.equals(proposal.tool, ignoreCase = true)
+            if (!matchesIntent) {
+                return ValidationResult.Invalid(
+                    reasonBn = "বাইরের তথ্যের প্রেক্ষিতে ঝুঁকিযুক্ত কাজ চালানোর জন্য ব্যবহারকারীর নিজস্ব সুস্পষ্ট নির্দেশ প্রয়োজন।",
+                    redactedParams = redacted,
+                )
+            }
+        }
 
         when (definition.paramSpec) {
             ParamSpec.NO_PARAMS -> {
@@ -120,9 +158,28 @@ class ToolValidator(
             }
         }
 
+        val effectiveDef = if (effectiveFence != definition.fence) {
+            definition.copy(fence = effectiveFence)
+        } else {
+            definition
+        }
+
         return ValidationResult.Valid(
-            definition = definition,
+            definition = effectiveDef,
             redactedParams = redacted,
         )
+    }
+
+    private fun isRedCategory(toolName: String): Boolean {
+        val lower = toolName.lowercase()
+        return lower.contains("delete") ||
+            lower.contains("remove") ||
+            lower.contains("money") ||
+            lower.contains("pay") ||
+            lower.contains("post") ||
+            lower.contains("call") ||
+            lower.contains("send_sms") ||
+            lower.contains("send_message") ||
+            lower.contains("send_email")
     }
 }

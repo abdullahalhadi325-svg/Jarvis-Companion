@@ -112,6 +112,35 @@ class PackageBoundaryTest {
         )
     }
 
+    @Test
+    fun `llama-lib native bridge is only accessed through router and models or composition root`() {
+        val sourceRoot = locateMainSourceRoot()
+        val allowedLlamaPackages = setOf("router", "models")
+        val violations = mutableListOf<String>()
+
+        val allSourceFiles = sourceRoot.walkTopDown().filter { it.isJvmSourceFile() }.toList()
+        for (file in allSourceFiles) {
+            val relative = file.relativeTo(sourceRoot).invariantSeparatorsPath
+            val topPkg = relative.substringBefore('/')
+            val isRootFile = !relative.contains('/') && file.name in allowedRootFiles
+
+            val referencesLlama = file.readLines().any { line ->
+                val trimmed = line.trim()
+                !trimmed.startsWith("//") && !trimmed.startsWith("*") &&
+                    (trimmed.contains("com.arm.aichat") || trimmed.contains("InferenceEngine"))
+            }
+
+            if (referencesLlama && topPkg !in allowedLlamaPackages && !isRootFile) {
+                violations += "${file.name} in package '$topPkg' illegally references llama-lib (allowed only in $allowedLlamaPackages and root)"
+            }
+        }
+
+        assertTrue(
+            "Disallowed llama-lib references detected:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+    }
+
     private fun File.isJvmSourceFile(): Boolean = isFile && extension.lowercase() in sourceExtensions
 
     private fun verifyDeclaredPackage(

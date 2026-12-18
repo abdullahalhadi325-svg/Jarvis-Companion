@@ -23,3 +23,5 @@ dependencyResolutionManagement {
 rootProject.name = "Jarvis Companion"
 
 include(":app")
+include(":llama-lib")
+project(":llama-lib").projectDir = file("third_party/llama_cpp/examples/llama.android/lib")

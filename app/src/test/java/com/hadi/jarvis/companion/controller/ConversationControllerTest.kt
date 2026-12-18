@@ -67,6 +67,8 @@ class ConversationControllerTest {
         params = emptyMap(),
         reason = "Turn on torch",
         source = ProposalSource.L0,
+        onlineProvider = null,
+        origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
     )
 
     private fun sampleReceipt(
@@ -80,6 +82,7 @@ class ConversationControllerTest {
         redactedParams = emptyMap(),
         fence = FenceLevel.SAFE,
         source = ProposalSource.L0,
+        onlineProvider = null,
         startedAtMonoMs = 100L,
         endedAtMonoMs = 120L,
         outcome = outcome,

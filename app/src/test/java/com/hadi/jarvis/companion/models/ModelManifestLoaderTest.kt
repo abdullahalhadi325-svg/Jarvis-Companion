@@ -13,7 +13,7 @@ class ModelManifestLoaderTest {
         val assetFile = locateManifestAsset()
         val entries = ModelManifestLoader.parse(assetFile.readText())
 
-        assertEquals(5, entries.size)
+        assertEquals(7, entries.size)
         assertEquals(
             listOf(
                 "kws-gigaspeech",
@@ -21,11 +21,13 @@ class ModelManifestLoaderTest {
                 "stt-bn-zipformer",
                 "tts-bn-piper",
                 "tts-espeak-data",
+                "qwen3-0.6b-q4_0",
+                "qwen3-1.7b-q4_k_m",
             ),
             entries.map { it.id },
         )
 
-        entries.forEach { entry ->
+        entries.take(5).forEach { entry ->
             assertNull("Expected null sizeBytes for ${entry.id}", entry.sizeBytes)
             assertNull("Expected null sha256 for ${entry.id}", entry.sha256)
         }
@@ -41,6 +43,16 @@ class ModelManifestLoaderTest {
         assertEquals("tts", entries[3].kind)
         assertEquals("tts-data", entries[4].kind)
         assertEquals("GPL-3.0-or-later (espeak-ng data)", entries[4].license)
+
+        assertEquals("slm-router", entries[5].kind)
+        assertEquals(428970080L, entries[5].sizeBytes)
+        assertEquals("da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4", entries[5].sha256)
+        assertEquals("Apache-2.0", entries[5].license)
+
+        assertEquals("local-llm", entries[6].kind)
+        assertEquals(1282439264L, entries[6].sizeBytes)
+        assertEquals("d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5", entries[6].sha256)
+        assertEquals("Apache-2.0", entries[6].license)
     }
 
     @Test

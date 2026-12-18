@@ -41,7 +41,15 @@ class ToolValidatorAndFenceTest {
     @Test
     fun `rejects unknown tool`() {
         val result = validator.validate(
-            proposal = ToolProposal("p1", "send_sms", emptyMap(), "test", ProposalSource.L0),
+            proposal = ToolProposal(
+                id = "p1",
+                tool = "send_sms",
+                params = emptyMap(),
+                reason = "test",
+                source = ProposalSource.L0,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
             alreadyProcessed = false,
         )
         assertTrue(result is ValidationResult.Invalid)
@@ -50,7 +58,15 @@ class ToolValidatorAndFenceTest {
     @Test
     fun `rejects blank proposal id`() {
         val result = validator.validate(
-            proposal = ToolProposal("   ", FrozenToolSpec.TOOL_TELL_TIME, emptyMap(), "test", ProposalSource.L0),
+            proposal = ToolProposal(
+                id = "   ",
+                tool = FrozenToolSpec.TOOL_TELL_TIME,
+                params = emptyMap(),
+                reason = "test",
+                source = ProposalSource.L0,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
             alreadyProcessed = false,
         )
         assertTrue(result is ValidationResult.Invalid)
@@ -59,7 +75,15 @@ class ToolValidatorAndFenceTest {
     @Test
     fun `rejects duplicate proposal id`() {
         val result = validator.validate(
-            proposal = ToolProposal("p1", FrozenToolSpec.TOOL_TELL_TIME, emptyMap(), "test", ProposalSource.L0),
+            proposal = ToolProposal(
+                id = "p1",
+                tool = FrozenToolSpec.TOOL_TELL_TIME,
+                params = emptyMap(),
+                reason = "test",
+                source = ProposalSource.L0,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
             alreadyProcessed = true,
         )
         assertTrue(result is ValidationResult.Invalid)
@@ -74,6 +98,8 @@ class ToolValidatorAndFenceTest {
                 params = mapOf("extra" to "secretValue"),
                 reason = "test",
                 source = ProposalSource.ONLINE,
+                onlineProvider = com.hadi.jarvis.companion.core.OnlineProvider.GEMINI,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
             ),
             alreadyProcessed = false,
         )
@@ -85,18 +111,28 @@ class ToolValidatorAndFenceTest {
     @Test
     fun `rejects open_app with missing param, extra param, or key outside frozen six`() {
         val missing = validator.validate(
-            ToolProposal("p3", FrozenToolSpec.TOOL_OPEN_APP, emptyMap(), "r", ProposalSource.L0),
+            ToolProposal(
+                id = "p3",
+                tool = FrozenToolSpec.TOOL_OPEN_APP,
+                params = emptyMap(),
+                reason = "r",
+                source = ProposalSource.L0,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
             alreadyProcessed = false,
         )
         assertTrue(missing is ValidationResult.Invalid)
 
         val extra = validator.validate(
             ToolProposal(
-                "p4",
-                FrozenToolSpec.TOOL_OPEN_APP,
-                mapOf("app" to "facebook", "token" to "abc123"),
-                "r",
-                ProposalSource.LOCAL_LLM,
+                id = "p4",
+                tool = FrozenToolSpec.TOOL_OPEN_APP,
+                params = mapOf("app" to "facebook", "token" to "abc123"),
+                reason = "r",
+                source = ProposalSource.LOCAL_LLM,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
             ),
             alreadyProcessed = false,
         )
@@ -108,11 +144,13 @@ class ToolValidatorAndFenceTest {
 
         val outsideKey = validator.validate(
             ToolProposal(
-                "p5",
-                FrozenToolSpec.TOOL_OPEN_APP,
-                mapOf("app" to "chrome"),
-                "r",
-                ProposalSource.SLM_ROUTER,
+                id = "p5",
+                tool = FrozenToolSpec.TOOL_OPEN_APP,
+                params = mapOf("app" to "chrome"),
+                reason = "r",
+                source = ProposalSource.SLM_ROUTER,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
             ),
             alreadyProcessed = false,
         )
@@ -121,6 +159,54 @@ class ToolValidatorAndFenceTest {
             mapOf("app" to ToolParamRedactor.REDACTED_MASK),
             (outsideKey as ValidationResult.Invalid).redactedParams,
         )
+    }
+
+    @Test
+    fun `rejects provider-source mismatch and external origin`() {
+        // ONLINE with null provider
+        val missingProvider = validator.validate(
+            ToolProposal(
+                id = "o1",
+                tool = FrozenToolSpec.TOOL_TELL_TIME,
+                params = emptyMap(),
+                reason = "r",
+                source = ProposalSource.ONLINE,
+                onlineProvider = null,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
+            alreadyProcessed = false,
+        )
+        assertTrue(missingProvider is ValidationResult.Invalid)
+
+        // Local with non-null provider
+        val extraProvider = validator.validate(
+            ToolProposal(
+                id = "l1",
+                tool = FrozenToolSpec.TOOL_TELL_TIME,
+                params = emptyMap(),
+                reason = "r",
+                source = ProposalSource.L0,
+                onlineProvider = com.hadi.jarvis.companion.core.OnlineProvider.GROQ,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
+            ),
+            alreadyProcessed = false,
+        )
+        assertTrue(extraProvider is ValidationResult.Invalid)
+
+        // External content origin
+        val externalOrigin = validator.validate(
+            ToolProposal(
+                id = "ext1",
+                tool = FrozenToolSpec.TOOL_TELL_TIME,
+                params = emptyMap(),
+                reason = "r",
+                source = ProposalSource.ONLINE,
+                onlineProvider = com.hadi.jarvis.companion.core.OnlineProvider.GEMINI,
+                origin = com.hadi.jarvis.companion.core.ProposalOrigin.EXTERNAL_CONTENT,
+            ),
+            alreadyProcessed = false,
+        )
+        assertTrue(externalOrigin is ValidationResult.Invalid)
     }
 
     @Test
@@ -157,8 +243,7 @@ class ToolValidatorAndFenceTest {
         assertFalse(fenceGate.requiresFingerApproval(FenceLevel.CONFIRM))
 
         val redDecision = fenceGate.evaluate(testRegistry.find("fake_red_tool")!!)
-        assertTrue(redDecision is FenceDecision.DenyRedTool)
-        assertEquals(FenceLevel.RED, (redDecision as FenceDecision.DenyRedTool).fence)
+        assertEquals(FenceDecision.RequireConfirmation(FenceLevel.RED), redDecision)
         assertTrue(fenceGate.requiresConfirmation(FenceLevel.RED))
         assertTrue(fenceGate.requiresFingerApproval(FenceLevel.RED))
     }
