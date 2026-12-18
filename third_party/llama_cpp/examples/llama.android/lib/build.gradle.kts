@@ -16,8 +16,30 @@ android {
         ndk {
              abiFilters += listOf("arm64-v8a")
         }
+        externalNativeBuild {
+            cmake {
+                arguments += "-DCMAKE_BUILD_TYPE=Release"
+                arguments += "-DCMAKE_MESSAGE_LOG_LEVEL=DEBUG"
+                arguments += "-DCMAKE_VERBOSE_MAKEFILE=ON"
+
+                arguments += "-DBUILD_SHARED_LIBS=ON"
+                arguments += "-DLLAMA_BUILD_APP=OFF"
+                arguments += "-DLLAMA_BUILD_COMMON=ON"
+                arguments += "-DLLAMA_OPENSSL=OFF"
+
+                arguments += "-DGGML_NATIVE=OFF"
+                arguments += "-DGGML_BACKEND_DL=ON"
+                arguments += "-DGGML_CPU_ALL_VARIANTS=ON"
+                arguments += "-DGGML_LLAMAFILE=OFF"
+            }
+        }
         aarMetadata {
             minCompileSdk = 34
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path("src/main/cpp/CMakeLists.txt")
         }
     }
     compileOptions {
@@ -44,6 +66,7 @@ dependencies {
 val llamaVendorRootPath = projectDir.resolve("../../..").canonicalPath
 val fetchLlamaVendor by tasks.registering {
     doLast {
+        println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::FETCH_START")
         val vendorRoot = File(llamaVendorRootPath)
         if (!vendorRoot.resolve("CMakeLists.txt").exists()) {
             val sha = "7b923e60af99239b876f33c192b736623ab573cf"
@@ -67,5 +90,8 @@ val fetchLlamaVendor by tasks.registering {
     }
 }
 tasks.named("preBuild") { dependsOn(fetchLlamaVendor) }
+tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
+    doFirst { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CONFIGURE_CMAKE_START") }
+}
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }
     .configureEach { dependsOn(fetchLlamaVendor) }
