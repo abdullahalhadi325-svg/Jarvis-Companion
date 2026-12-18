@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -15,6 +16,7 @@ import com.hadi.jarvis.companion.ui.theme.JarvisCompanionTheme
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_MODELS = "models"
+private const val ROUTE_SPEECH_SPIKE = "speech_spike"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,6 +36,7 @@ private fun JarvisApp(
 ) {
     val navController = rememberNavController()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val hostProvider = LocalContext.current.applicationContext as SpeechSpikeHostProvider
 
     NavHost(
         navController = navController,
@@ -48,10 +51,21 @@ private fun JarvisApp(
                         launchSingleTop = true
                     }
                 },
+                onSpeechSpikeClick = {
+                    navController.navigate(ROUTE_SPEECH_SPIKE) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable(ROUTE_MODELS) {
             ModelsScreen(
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+        composable(ROUTE_SPEECH_SPIKE) {
+            SpeechSpikeScreen(
+                host = hostProvider.speechSpikeHost,
                 onNavigateBack = { navController.popBackStack() },
             )
         }

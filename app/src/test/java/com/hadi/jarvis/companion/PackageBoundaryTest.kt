@@ -8,6 +8,10 @@ class PackageBoundaryTest {
 
     private val basePackage = "com.hadi.jarvis.companion"
 
+    private val allowedRootFiles = setOf(
+        "JarvisApplication.kt",
+    )
+
     private val isolatedModules = setOf(
         "audio",
         "speech",
@@ -39,19 +43,57 @@ class PackageBoundaryTest {
         }
     }
 
+    private val sourceExtensions = setOf("kt", "java")
+
     @Test
     fun `package boundaries enforce explicit ui to controller to core and module to core allowlist`() {
         val sourceRoot = locateMainSourceRoot()
         val violations = mutableListOf<String>()
+        val knownPackages = allowedInternalImports.keys
 
+        // (a) & (b) Scan root-package source files (.kt and .java); only composition-root allowlist files may reside there.
+        val rootSourceFiles = sourceRoot.listFiles()
+            ?.filter { it.isJvmSourceFile() }
+            .orEmpty()
+        for (requiredRootFile in allowedRootFiles) {
+            assertTrue(
+                "Expected composition-root file '$requiredRootFile' to exist in ${sourceRoot.path}",
+                File(sourceRoot, requiredRootFile).isFile,
+            )
+        }
+        for (rootFile in rootSourceFiles) {
+            if (rootFile.name !in allowedRootFiles) {
+                violations += "Disallowed root-package file '${rootFile.name}' (allowed root files: $allowedRootFiles)"
+            }
+            verifyDeclaredPackage(sourceRoot, rootFile, violations)
+            val internalRefs = extractInternalReferences(rootFile)
+            for (target in internalRefs) {
+                if (target !in knownPackages) {
+                    violations += "${rootFile.name} (root package) references unknown package '$target'"
+                }
+            }
+        }
+
+        // (c) Reject any top-level package directory not in the known module list.
+        val topLevelDirs = sourceRoot.listFiles()
+            ?.filter { it.isDirectory }
+            .orEmpty()
+        for (dir in topLevelDirs) {
+            if (dir.name !in knownPackages) {
+                violations += "Unknown top-level package '${dir.name}' under $basePackage (allowed: $knownPackages)"
+            }
+        }
+
+        // (d) Enforce existing internal dependency rules and declared package matching across all known packages.
         for ((pkg, allowedTargets) in allowedInternalImports) {
             val pkgDir = File(sourceRoot, pkg)
             assertTrue("Expected package directory to exist: ${pkgDir.path}", pkgDir.isDirectory)
 
-            val ktFiles = pkgDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
-            assertTrue("Expected at least one Kotlin file in package '$pkg'", ktFiles.isNotEmpty())
+            val sourceFiles = pkgDir.walkTopDown().filter { it.isJvmSourceFile() }.toList()
+            assertTrue("Expected at least one Kotlin or Java file in package '$pkg'", sourceFiles.isNotEmpty())
 
-            for (file in ktFiles) {
+            for (file in sourceFiles) {
+                verifyDeclaredPackage(sourceRoot, file, violations)
                 val internalRefs = extractInternalReferences(file)
                 for (target in internalRefs) {
                     if (target !in allowedTargets) {
@@ -67,10 +109,66 @@ class PackageBoundaryTest {
         )
     }
 
+    private fun File.isJvmSourceFile(): Boolean = isFile && extension.lowercase() in sourceExtensions
+
+    private fun verifyDeclaredPackage(
+        sourceRoot: File,
+        file: File,
+        violations: MutableList<String>,
+    ) {
+        val expectedPackage = expectedPackageForFile(sourceRoot, file)
+        val declaredPackage = extractDeclaredPackage(file)
+        if (declaredPackage != expectedPackage) {
+            violations += "${file.name} declares package '${declaredPackage ?: "<none>"}' " +
+                "which does not match expected package '$expectedPackage'"
+        }
+    }
+
+    private fun expectedPackageForFile(sourceRoot: File, file: File): String {
+        val parentDir = file.parentFile ?: error("Missing parent directory for ${file.path}")
+        val relativeDir = parentDir.relativeTo(sourceRoot).invariantSeparatorsPath
+        return if (relativeDir.isEmpty() || relativeDir == ".") {
+            basePackage
+        } else {
+            "$basePackage.${relativeDir.replace('/', '.')}"
+        }
+    }
+
+    private fun extractDeclaredPackage(file: File): String? {
+        val packageRegex = Regex(
+            """^\s*package\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)\s*;?\s*(?://.*|/\*.*\*/\s*)?$""",
+        )
+        var inBlockComment = false
+        for (rawLine in file.readLines()) {
+            var line = rawLine.trim()
+            if (inBlockComment) {
+                val endIdx = line.indexOf("*/")
+                if (endIdx < 0) continue
+                line = line.substring(endIdx + 2).trim()
+                inBlockComment = false
+            }
+            if (line.startsWith("/*")) {
+                val endIdx = line.indexOf("*/", startIndex = 2)
+                if (endIdx < 0) {
+                    inBlockComment = true
+                    continue
+                }
+                line = line.substring(endIdx + 2).trim()
+            }
+            if (line.isEmpty() || line.startsWith("//")) {
+                continue
+            }
+            return packageRegex.matchEntire(line)?.groupValues?.get(1)
+        }
+        return null
+    }
+
     private fun extractInternalReferences(file: File): Set<String> {
         val refs = mutableSetOf<String>()
-        val importRegex = Regex("""^\s*import\s+${Regex.escape(basePackage)}\.([a-zA-Z0-9_]+)(?:\.|\s|$)""")
-        val inlineRegex = Regex("""${Regex.escape(basePackage)}\.([a-zA-Z0-9_]+)\.""")
+        val importRegex = Regex(
+            """^\s*import\s+(?:static\s+)?${Regex.escape(basePackage)}\.([a-zA-Z0-9_]+)(?:\.|\s|;|$)""",
+        )
+        val inlineRegex = Regex("""${Regex.escape(basePackage)}\.([a-zA-Z0-9_]+)(?=[^a-zA-Z0-9_]|$)""")
 
         for (line in file.readLines()) {
             val trimmed = line.trim()

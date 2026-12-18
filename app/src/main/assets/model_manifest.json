@@ -1,0 +1,47 @@
+[
+  {
+    "id": "kws-gigaspeech",
+    "kind": "kws",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+    "sizeBytes": null,
+    "sha256": null,
+    "license": "Apache-2.0 claimed in package README; training-data terms open",
+    "source": "k2-fsa/sherpa-onnx official KWS model list"
+  },
+  {
+    "id": "vad-silero",
+    "kind": "vad",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    "sizeBytes": null,
+    "sha256": null,
+    "license": "MIT",
+    "source": "k2-fsa/sherpa-onnx official docs"
+  },
+  {
+    "id": "stt-bn-zipformer",
+    "kind": "stt",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09.tar.bz2",
+    "sizeBytes": null,
+    "sha256": null,
+    "license": "uncertain - no license stated on source model card",
+    "source": "k2-fsa/sherpa-onnx official online-transducer model list; alphacep/vosk-model-small-streaming-bn"
+  },
+  {
+    "id": "tts-bn-piper",
+    "kind": "tts",
+    "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/bn/bn_BD/google/medium/bn_BD-google-medium.onnx",
+    "sizeBytes": null,
+    "sha256": null,
+    "license": "CC BY-SA 4.0 + CMU notice + Hi-Fi TTS CC BY 4.0 attribution (chain, scope uncertain)",
+    "source": "rhasspy/piper-voices bn_BD-google-medium, retrained from hifi_tts_92"
+  },
+  {
+    "id": "tts-espeak-data",
+    "kind": "tts-data",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2",
+    "sizeBytes": null,
+    "sha256": null,
+    "license": "GPL-3.0-or-later (espeak-ng data)",
+    "source": "k2-fsa/sherpa-onnx official Piper TTS docs"
+  }
+]

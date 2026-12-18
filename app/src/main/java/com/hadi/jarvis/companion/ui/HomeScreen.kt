@@ -39,6 +39,7 @@ fun HomeScreen(
     state: JarvisState,
     onTalkClick: () -> Unit,
     onModelsClick: () -> Unit,
+    onSpeechSpikeClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Scaffold(
@@ -73,41 +74,64 @@ fun HomeScreen(
 
                 StatusRow(state = state)
 
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
                 ) {
-                    Button(
-                        onClick = onTalkClick,
-                        shape = MaterialTheme.shapes.medium,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("talk_to_jarvis_button"),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
                     ) {
-                        Text(
-                            text = stringResource(R.string.action_talk_to_jarvis),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
+                        Button(
+                            onClick = onTalkClick,
+                            shape = MaterialTheme.shapes.medium,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("talk_to_jarvis_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_talk_to_jarvis),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onModelsClick,
+                            shape = MaterialTheme.shapes.medium,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("models_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_models),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
                     }
 
                     OutlinedButton(
-                        onClick = onModelsClick,
+                        onClick = onSpeechSpikeClick,
                         shape = MaterialTheme.shapes.medium,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.onBackground,
                         ),
                         modifier = Modifier
+                            .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .testTag("models_button"),
+                            .testTag("speech_spike_button"),
                     ) {
                         Text(
-                            text = stringResource(R.string.action_models),
+                            text = stringResource(R.string.action_speech_spike),
                             style = MaterialTheme.typography.labelLarge,
                         )
                     }
