@@ -13,7 +13,9 @@ fun mapJarvisStateToOrbVisualState(state: JarvisState): OrbVisualState = when (s
     JarvisState.Listening -> OrbVisualState.LISTENING
     JarvisState.Thinking -> OrbVisualState.THINKING
     JarvisState.Speaking -> OrbVisualState.SPEAKING
-    JarvisState.Working -> OrbVisualState.WORKING
+    JarvisState.Working,
+    JarvisState.Confirming,
+    -> OrbVisualState.WORKING
     is JarvisState.Error -> OrbVisualState.ERROR
 }
 

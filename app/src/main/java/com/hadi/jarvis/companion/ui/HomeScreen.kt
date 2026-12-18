@@ -42,6 +42,7 @@ fun HomeScreen(
     onSpeechSpikeClick: () -> Unit,
     onOrbClick: () -> Unit,
     onWakeMeasureClick: () -> Unit,
+    onPhase1DiagnosticClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Scaffold(
@@ -178,6 +179,24 @@ fun HomeScreen(
                             )
                         }
                     }
+
+                    OutlinedButton(
+                        onClick = onPhase1DiagnosticClick,
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("phase1_diagnostic_button"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_phase1_diagnostic),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
         }
@@ -191,7 +210,9 @@ private fun StatusRow(state: JarvisState) {
         JarvisState.Listening,
         JarvisState.Thinking,
         JarvisState.Speaking,
-        JarvisState.Working -> MaterialTheme.colorScheme.primary
+        JarvisState.Working,
+        JarvisState.Confirming,
+        -> MaterialTheme.colorScheme.primary
         is JarvisState.Error -> MaterialTheme.colorScheme.error
     }
 
@@ -201,6 +222,7 @@ private fun StatusRow(state: JarvisState) {
         JarvisState.Thinking -> stringResource(R.string.status_thinking)
         JarvisState.Speaking -> stringResource(R.string.status_speaking)
         JarvisState.Working -> stringResource(R.string.status_working)
+        JarvisState.Confirming -> stringResource(R.string.status_confirming)
         is JarvisState.Error -> stringResource(R.string.status_error, state.message)
     }
 

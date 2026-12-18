@@ -21,6 +21,7 @@ private const val ROUTE_MODELS = "models"
 private const val ROUTE_SPEECH_SPIKE = "speech_spike"
 private const val ROUTE_ORB_SPIKE = "orb_spike"
 private const val ROUTE_WAKE_MEASURE = "wake_measure"
+private const val ROUTE_PHASE1_DIAGNOSTIC = "phase1_diagnostic"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,12 +60,14 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun JarvisApp(
-    viewModel: JarvisViewModel = viewModel(),
-) {
+private fun JarvisApp() {
     val navController = rememberNavController()
-    val state by viewModel.state.collectAsStateWithLifecycle()
     val appContext = LocalContext.current.applicationContext
+    val phase1Provider = appContext as Phase1HostProvider
+    val viewModel: JarvisViewModel = viewModel(
+        factory = JarvisViewModel.factory(phase1Provider.phase1Host),
+    )
+    val state by viewModel.state.collectAsStateWithLifecycle()
     val speechProvider = appContext as SpeechSpikeHostProvider
     val orbProvider = appContext as OrbSpikeHostProvider
     val wakeProvider = appContext as WakeMeasureHostProvider
@@ -97,6 +100,11 @@ private fun JarvisApp(
                         launchSingleTop = true
                     }
                 },
+                onPhase1DiagnosticClick = {
+                    navController.navigate(ROUTE_PHASE1_DIAGNOSTIC) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable(ROUTE_MODELS) {
@@ -119,6 +127,12 @@ private fun JarvisApp(
         composable(ROUTE_WAKE_MEASURE) {
             WakeMeasureScreen(
                 host = wakeProvider.wakeMeasureHost,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+        composable(ROUTE_PHASE1_DIAGNOSTIC) {
+            Phase1DiagnosticScreen(
+                host = phase1Provider.phase1Host,
                 onNavigateBack = { navController.popBackStack() },
             )
         }

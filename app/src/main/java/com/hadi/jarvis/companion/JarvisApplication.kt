@@ -10,6 +10,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import com.hadi.jarvis.companion.audio.AndroidAudioFrameSource
+import com.hadi.jarvis.companion.audio.AudioPipeline
+import com.hadi.jarvis.companion.controller.AppEventBus
+import com.hadi.jarvis.companion.controller.ConversationController
+import com.hadi.jarvis.companion.controller.InMemoryJourneyLog
+import com.hadi.jarvis.companion.controller.JarvisState
+import com.hadi.jarvis.companion.core.EventBus
+import com.hadi.jarvis.companion.core.JarvisEvent
+import com.hadi.jarvis.companion.core.JourneyEntry
+import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.diagnostics.BatteryRunKind
 import com.hadi.jarvis.companion.diagnostics.ColdWarm
 import com.hadi.jarvis.companion.diagnostics.JourneyEventType
@@ -24,6 +34,8 @@ import com.hadi.jarvis.companion.models.ModelManifestLoader
 import com.hadi.jarvis.companion.orb.OrbMeasurementSink
 import com.hadi.jarvis.companion.orb.OrbOverlayController
 import com.hadi.jarvis.companion.orb.OrbSurfaceView
+import com.hadi.jarvis.companion.router.L0RouterBusAdapter
+import com.hadi.jarvis.companion.router.L0RuleEngine
 import com.hadi.jarvis.companion.speech.KwsEngineEvent
 import com.hadi.jarvis.companion.speech.ModelAcquisitionResult
 import com.hadi.jarvis.companion.speech.ModelStorageManager
@@ -41,6 +53,9 @@ import com.hadi.jarvis.companion.ui.BatteryKindUi
 import com.hadi.jarvis.companion.ui.BatterySnapshotUi
 import com.hadi.jarvis.companion.ui.OrbSpikeHost
 import com.hadi.jarvis.companion.ui.OrbSpikeHostProvider
+import com.hadi.jarvis.companion.ui.Phase1AudioEffectsUi
+import com.hadi.jarvis.companion.ui.Phase1Host
+import com.hadi.jarvis.companion.ui.Phase1HostProvider
 import com.hadi.jarvis.companion.ui.SpeechSpikeHost
 import com.hadi.jarvis.companion.ui.SpeechSpikeHostProvider
 import com.hadi.jarvis.companion.ui.SpeechSpikeUiState
@@ -55,6 +70,7 @@ import com.hadi.jarvis.companion.ui.WakeMeasureUiState
 import com.hadi.jarvis.companion.ui.WakeModeUi
 import com.hadi.jarvis.companion.ui.WakeReadinessUi
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -74,7 +90,8 @@ class JarvisApplication :
     SpeechSpikeHostProvider,
     OrbSpikeHostProvider,
     WakeMeasureHostProvider,
-    WakeListeningControllerProvider {
+    WakeListeningControllerProvider,
+    Phase1HostProvider {
 
     override lateinit var speechSpikeHost: SpeechSpikeHost
         private set
@@ -86,6 +103,9 @@ class JarvisApplication :
         private set
 
     override lateinit var wakeListeningController: WakeListeningController
+        private set
+
+    override lateinit var phase1Host: Phase1Host
         private set
 
     override fun onCreate() {
@@ -156,6 +176,43 @@ class JarvisApplication :
             measurementLog = measurementLog,
         )
         wakeMeasureHost = wakeCoordinator
+
+        val phase1Scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val phase1JourneyLog = InMemoryJourneyLog()
+        val eventBus = AppEventBus(
+            scope = phase1Scope,
+            defaultDispatcher = Dispatchers.Default,
+            journeyLogSink = phase1JourneyLog,
+        )
+        val conversationController = ConversationController(
+            scope = phase1Scope,
+            bus = eventBus,
+            journeyLog = phase1JourneyLog,
+        )
+        val audioPipeline = AudioPipeline(
+            scope = phase1Scope,
+            frameSource = AndroidAudioFrameSource(this),
+            bus = eventBus,
+            journeyLogSink = phase1JourneyLog,
+        )
+        val l0Engine = L0RuleEngine(journeyLogSink = phase1JourneyLog)
+        val l0Adapter = L0RouterBusAdapter(
+            engine = l0Engine,
+            bus = eventBus,
+            journeyLogSink = phase1JourneyLog,
+        )
+
+        conversationController.attachToBus(eventBus)
+        audioPipeline.attachToBus()
+        l0Adapter.attachToBus()
+
+        phase1Host = AppPhase1Host(
+            scope = phase1Scope,
+            bus = eventBus,
+            controller = conversationController,
+            audioPipeline = audioPipeline,
+            journeyLog = phase1JourneyLog,
+        )
     }
 }
 
@@ -2248,5 +2305,88 @@ private class AppWakeMeasureCoordinator(
         WakeEnvironment.FAR -> WakeEnvUi.FAR
         WakeEnvironment.NOISY -> WakeEnvUi.NOISY
         WakeEnvironment.POCKET -> WakeEnvUi.POCKET
+    }
+}
+
+private class AppPhase1Host(
+    scope: CoroutineScope,
+    private val bus: EventBus,
+    private val controller: ConversationController,
+    private val audioPipeline: AudioPipeline,
+    journeyLog: InMemoryJourneyLog,
+) : Phase1Host {
+
+    override val controllerState: StateFlow<JarvisState> = controller.state
+    override val captionBn: StateFlow<String> = controller.captionBn
+    override val voiceLevel: StateFlow<Float> = controller.voiceLevel
+    override val audioRunning: StateFlow<Boolean> = audioPipeline.isRunning
+    override val droppedFrameCount: StateFlow<Long> = audioPipeline.droppedFrameCount
+    override val hasRecordPermission: StateFlow<Boolean> = audioPipeline.hasRecordPermission
+    override val recentJourneyEntries: StateFlow<List<JourneyEntry>> = journeyLog.entries
+
+    private val _audioEffectsStatus = MutableStateFlow(Phase1AudioEffectsUi())
+    override val audioEffectsStatus: StateFlow<Phase1AudioEffectsUi> = _audioEffectsStatus.asStateFlow()
+
+    private val _lastL0Summary = MutableStateFlow("None yet")
+    override val lastL0Summary: StateFlow<String> = _lastL0Summary.asStateFlow()
+
+    @Volatile
+    private var lastTranscriptTurnId: String? = null
+
+    init {
+        scope.launch {
+            audioPipeline.effectsStatus.collect { status ->
+                _audioEffectsStatus.value = Phase1AudioEffectsUi(
+                    echoCanceler = status.echoCanceler.name,
+                    noiseSuppressor = status.noiseSuppressor.name,
+                )
+            }
+        }
+        bus.subscribe { envelope ->
+            when (val evt = envelope.event) {
+                is JarvisEvent.TranscriptReady -> {
+                    lastTranscriptTurnId = envelope.turnId
+                }
+
+                is JarvisEvent.ToolProposed -> {
+                    if (evt.proposal.source == ProposalSource.L0) {
+                        val paramsSummary = if (evt.proposal.params.isEmpty()) {
+                            "no params"
+                        } else {
+                            evt.proposal.params.entries.joinToString(", ") { "${it.key}=${it.value}" }
+                        }
+                        _lastL0Summary.value = "${evt.proposal.tool} ($paramsSummary)"
+                    }
+                }
+
+                is JarvisEvent.ClarificationRequested -> {
+                    _lastL0Summary.value = "${evt.kind.name}: ${evt.textBn}"
+                }
+
+                JarvisEvent.StopTriggered -> {
+                    if (envelope.turnId != null && envelope.turnId == lastTranscriptTurnId) {
+                        _lastL0Summary.value = "StopCommand"
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    override fun onTalkPressed() {
+        bus.publish(JarvisEvent.TalkTriggered, turnId = UUID.randomUUID().toString())
+    }
+
+    override fun onStopPressed() {
+        bus.publish(JarvisEvent.StopTriggered, turnId = controller.currentActiveTurnId())
+    }
+
+    override fun publishPresetTranscript(text: String) {
+        bus.publish(JarvisEvent.TranscriptReady(text), turnId = UUID.randomUUID().toString())
+    }
+
+    override fun refreshRecordPermission() {
+        audioPipeline.refreshPermissionState()
     }
 }

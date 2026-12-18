@@ -1,18 +1,26 @@
 package com.hadi.jarvis.companion.ui
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
-import com.hadi.jarvis.companion.controller.ConversationController
+import androidx.lifecycle.ViewModelProvider
 import com.hadi.jarvis.companion.controller.JarvisState
-import com.hadi.jarvis.companion.core.JarvisEvent
 import kotlinx.coroutines.flow.StateFlow
 
-class JarvisViewModel : ViewModel() {
-    private val controller = ConversationController(scope = viewModelScope)
-
-    val state: StateFlow<JarvisState> = controller.state
+class JarvisViewModel(
+    private val host: Phase1Host,
+) : ViewModel() {
+    val state: StateFlow<JarvisState> = host.controllerState
 
     fun onTalkToJarvis() {
-        controller.onEvent(JarvisEvent.TalkTriggered)
+        host.onTalkPressed()
+    }
+
+    companion object {
+        fun factory(host: Phase1Host): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return JarvisViewModel(host) as T
+                }
+            }
     }
 }

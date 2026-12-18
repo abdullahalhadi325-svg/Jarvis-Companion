@@ -7,20 +7,93 @@ package com.hadi.jarvis.companion.core
 sealed class JarvisEvent {
     data object TalkTriggered : JarvisEvent()
     data object StopTriggered : JarvisEvent()
+    data class PartialTranscript(val text: String) : JarvisEvent()
     data class TranscriptReady(val text: String) : JarvisEvent()
+    data object StillThinking : JarvisEvent()
+    data class TurnCancelled(val reason: CancelReason) : JarvisEvent()
     data class TierSelected(val tier: BrainTier) : JarvisEvent()
     data class ToolProposed(val proposal: ToolProposal, val fence: FenceLevel) : JarvisEvent()
+    data class ClarificationRequested(val textBn: String, val kind: ClarificationKind) : JarvisEvent()
+    data class ConfirmationRequested(
+        val proposalId: String,
+        val fence: FenceLevel,
+        val summaryBn: String,
+        val expiresAtMonoMs: Long,
+    ) : JarvisEvent()
+    data class ConfirmationGranted(val proposalId: String, val method: ConfirmationMethod) : JarvisEvent()
+    data class ConfirmationDenied(val proposalId: String, val reason: DenialReason) : JarvisEvent()
+    data class ToolFinished(val receipt: ActionReceipt) : JarvisEvent()
+    // Deprecated: kept for compatibility; from P1-A on, nothing emits it; ToolFinished(receipt) is the only completion truth.
     data class ToolCompleted(val result: ToolResult) : JarvisEvent()
     data class SpeechStarted(val utterance: String) : JarvisEvent()
     data object SpeechFinished : JarvisEvent()
+    data class CaptionChanged(val textBn: String) : JarvisEvent()
+    data class VoiceLevelChanged(val level: Float) : JarvisEvent()
+    data class AudioFailed(val reasonBn: String) : JarvisEvent()
     data class FaultOccurred(val message: String) : JarvisEvent()
     data object Reset : JarvisEvent()
 }
 
+enum class CancelReason {
+    STOP,
+    REPLACED,
+    TIMEOUT,
+}
+
+enum class ClarificationKind {
+    AMBIGUOUS,
+    NO_MATCH,
+}
+
+enum class ConfirmationMethod {
+    VOICE,
+    TAP,
+}
+
+enum class DenialReason {
+    USER,
+    TIMEOUT,
+}
+
+enum class ProposalSource {
+    L0,
+    SLM_ROUTER,
+    LOCAL_LLM,
+    ONLINE,
+    CLAUDE,
+    USER_UI,
+    SYSTEM,
+}
+
+enum class ReceiptOutcome {
+    VERIFIED,
+    UNVERIFIED,
+    FAILED,
+    REFUSED,
+    STOPPED,
+    HELD_LOCKED,
+    EXPIRED,
+}
+
 data class ToolProposal(
+    val id: String,
     val tool: String,
     val params: Map<String, String>,
     val reason: String,
+    val source: ProposalSource,
+)
+
+data class ActionReceipt(
+    val proposalId: String,
+    val tool: String,
+    val redactedParams: Map<String, String>,
+    val fence: FenceLevel,
+    val source: ProposalSource,
+    val startedAtMonoMs: Long,
+    val endedAtMonoMs: Long,
+    val outcome: ReceiptOutcome,
+    val proofBn: String?,
+    val failureReasonBn: String?,
 )
 
 sealed class ToolResult {
@@ -44,4 +117,27 @@ enum class FenceLevel {
     SAFE,
     CONFIRM,
     RED,
+}
+
+data class BusEnvelope(
+    val event: JarvisEvent,
+    val sequence: Long,
+    val monotonicMs: Long,
+    val turnId: String?,
+)
+
+interface EventBus {
+    fun publish(event: JarvisEvent, turnId: String? = null)
+    fun subscribe(handler: (BusEnvelope) -> Unit): AutoCloseable
+}
+
+data class JourneyEntry(
+    val monotonicMs: Long,
+    val turnId: String?,
+    val kind: String,
+    val detail: String,
+)
+
+interface JourneyLogSink {
+    fun record(entry: JourneyEntry)
 }
