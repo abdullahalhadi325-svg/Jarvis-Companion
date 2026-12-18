@@ -6,7 +6,6 @@ android {
     namespace = "com.arm.aichat"
     compileSdk = 36
 
-    ndkVersion = "29.0.13113456"
 
     defaultConfig {
         minSdk = 29
@@ -41,7 +40,6 @@ android {
     externalNativeBuild {
         cmake {
             path("src/main/cpp/CMakeLists.txt")
-            version = "3.31.6"
         }
     }
     compileOptions {
