@@ -5,7 +5,7 @@ Packet ID: `P0-01`
 ## Build & Test
 
 - Debug APK: `./gradlew :app:assembleDebug`
-- Release APK: `./gradlew :app:assembleRelease` (requires `KEYSTORE_PATH`, `STORE_PASSWORD`, and `KEY_PASSWORD` plus the release keystore; release builds fail if signing credentials are absent)
+- Release APK: `./gradlew :app:assembleRelease` (requires `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` plus the release keystore; release builds fail if signing credentials are absent)
 - Unit tests: `./gradlew :app:testDebugUnitTest`
 
 ## Architecture Summary (10 Lines)
