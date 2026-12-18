@@ -1,43 +1,29 @@
 package com.hadi.jarvis.companion.tools
 
 import com.hadi.jarvis.companion.core.FenceLevel
-import com.hadi.jarvis.companion.core.ToolProposal
-import com.hadi.jarvis.companion.core.ToolResult
 
-// README: tool execution with fences and receipts
+sealed class FenceDecision {
+    data class ExecuteDirectly(val fence: FenceLevel) : FenceDecision()
+    data class RequireConfirmation(val fence: FenceLevel) : FenceDecision()
+    data class DenyRedTool(val fence: FenceLevel, val reasonBn: String) : FenceDecision()
+}
+
+/**
+ * Computes the safety gate decision solely from the trusted [ToolDefinition] in the executor registry.
+ * Never trusts claimed fences from proposals and never produces a success outcome on its own.
+ */
 class ToolFenceGate {
     fun requiresFingerApproval(fence: FenceLevel): Boolean = fence == FenceLevel.RED
 
     fun requiresConfirmation(fence: FenceLevel): Boolean =
         fence == FenceLevel.CONFIRM || fence == FenceLevel.RED
 
-    fun evaluate(
-        proposal: ToolProposal,
-        fence: FenceLevel,
-        ownerApproved: Boolean,
-    ): ToolResult = when (fence) {
-        FenceLevel.SAFE -> ToolResult.Success(
-            proof = "Gate approval only (not an executed receipt) for ${proposal.tool} under $fence",
+    fun evaluate(definition: ToolDefinition): FenceDecision = when (definition.fence) {
+        FenceLevel.SAFE -> FenceDecision.ExecuteDirectly(FenceLevel.SAFE)
+        FenceLevel.CONFIRM -> FenceDecision.RequireConfirmation(FenceLevel.CONFIRM)
+        FenceLevel.RED -> FenceDecision.DenyRedTool(
+            fence = FenceLevel.RED,
+            reasonBn = "উচ্চ-ঝুঁকির কাজ (${definition.name}) এই ধাপে অনুমতি ছাড়া বা স্বয়ংক্রিয়ভাবে চালানো নিষিদ্ধ।",
         )
-
-        FenceLevel.CONFIRM -> if (ownerApproved) {
-            ToolResult.Success(
-                proof = "Gate approval only (not an executed receipt) for ${proposal.tool} under $fence",
-            )
-        } else {
-            ToolResult.Failure(
-                reason = "Owner confirmation required for CONFIRM action: ${proposal.tool}",
-            )
-        }
-
-        FenceLevel.RED -> if (ownerApproved) {
-            ToolResult.Success(
-                proof = "Gate approval only (not an executed receipt) for ${proposal.tool} under $fence",
-            )
-        } else {
-            ToolResult.Failure(
-                reason = "Owner finger approval required for RED action: ${proposal.tool}",
-            )
-        }
     }
 }

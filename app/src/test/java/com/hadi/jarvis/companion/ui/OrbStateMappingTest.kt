@@ -14,7 +14,7 @@ class OrbStateMappingTest {
         assertEquals(OrbVisualState.THINKING, mapJarvisStateToOrbVisualState(JarvisState.Thinking))
         assertEquals(OrbVisualState.SPEAKING, mapJarvisStateToOrbVisualState(JarvisState.Speaking))
         assertEquals(OrbVisualState.WORKING, mapJarvisStateToOrbVisualState(JarvisState.Working))
-        assertEquals(OrbVisualState.WORKING, mapJarvisStateToOrbVisualState(JarvisState.Confirming))
+        assertEquals(OrbVisualState.THINKING, mapJarvisStateToOrbVisualState(JarvisState.Confirming))
         assertEquals(OrbVisualState.ERROR, mapJarvisStateToOrbVisualState(JarvisState.Error("boom")))
     }
 }

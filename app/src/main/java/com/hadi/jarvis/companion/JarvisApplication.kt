@@ -19,8 +19,13 @@ import com.hadi.jarvis.companion.controller.ConversationController
 import com.hadi.jarvis.companion.controller.InMemoryJourneyLog
 import com.hadi.jarvis.companion.controller.JarvisEventBus
 import com.hadi.jarvis.companion.controller.JarvisState
+import com.hadi.jarvis.companion.core.ActionReceipt
+import com.hadi.jarvis.companion.core.ConfirmationMethod
+import com.hadi.jarvis.companion.core.DenialReason
 import com.hadi.jarvis.companion.core.EventBus
 import com.hadi.jarvis.companion.core.JarvisEvent
+import com.hadi.jarvis.companion.phone.AndroidPhoneServiceAdapter
+import com.hadi.jarvis.companion.tools.ToolExecutor
 import com.hadi.jarvis.companion.diagnostics.BatteryRunKind
 import com.hadi.jarvis.companion.diagnostics.ColdWarm
 import com.hadi.jarvis.companion.diagnostics.JourneyEventType
@@ -52,6 +57,7 @@ import com.hadi.jarvis.companion.speech.WakeListeningService
 import com.hadi.jarvis.companion.speech.WakeServiceCallbacks
 import com.hadi.jarvis.companion.ui.BatteryKindUi
 import com.hadi.jarvis.companion.ui.BatterySnapshotUi
+import com.hadi.jarvis.companion.ui.ConfirmationPromptUi
 import com.hadi.jarvis.companion.ui.JarvisPhase1Host
 import com.hadi.jarvis.companion.ui.JarvisPhase1HostProvider
 import com.hadi.jarvis.companion.ui.JourneyEntryUi
@@ -244,6 +250,15 @@ class JarvisApplication :
             ),
             eventBus = phase1Bus,
         )
+        val phoneAdapter = AndroidPhoneServiceAdapter(this)
+        val phase1ToolExecutor = ToolExecutor(
+            eventBus = phase1Bus,
+            phoneAdapter = phoneAdapter,
+            journeyLog = phase1JourneyLog,
+            scope = phase1Scope,
+            workerDispatcher = Dispatchers.IO,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+        )
         val appPhase1Host = AppPhase1Host(
             scope = phase1Scope,
             eventBus = phase1Bus,
@@ -251,10 +266,12 @@ class JarvisApplication :
             audioPipeline = phase1AudioPipeline,
             journeyLog = phase1JourneyLog,
             hasRecordPermission = rawAudioSource::hasRecordPermission,
+            monotonicClockMs = SystemClock::elapsedRealtime,
         )
         phase1Controller.attachToBus()
         phase1AudioPipeline.attachToBus()
         phase1L0Adapter.attachToBus()
+        phase1ToolExecutor.attachToBus()
         appPhase1Host.attachToBus()
         phase1Host = appPhase1Host
     }
@@ -462,6 +479,7 @@ private class AppSpeechSpikeCoordinator(
                         kind = entry.kind,
                         license = entry.license,
                         source = entry.source,
+                        sizeBytes = entry.sizeBytes,
                         hasExpectedSha256 = entry.sha256 != null,
                         status = status,
                     )
@@ -2464,6 +2482,7 @@ private class AppPhase1Host(
     audioPipeline: AudioPipeline,
     journeyLog: InMemoryJourneyLog,
     private val hasRecordPermission: () -> Boolean,
+    private val monotonicClockMs: () -> Long,
 ) : JarvisPhase1Host {
 
     override val controllerState: StateFlow<JarvisState> = controller.state
@@ -2485,6 +2504,15 @@ private class AppPhase1Host(
 
     private val _recentJourneyEntries = MutableStateFlow<List<JourneyEntryUi>>(emptyList())
     override val recentJourneyEntries: StateFlow<List<JourneyEntryUi>> = _recentJourneyEntries.asStateFlow()
+
+    private val _latestReceipt = MutableStateFlow<ActionReceipt?>(null)
+    override val latestReceipt: StateFlow<ActionReceipt?> = _latestReceipt.asStateFlow()
+
+    private val _pendingConfirmation = MutableStateFlow<ConfirmationPromptUi?>(null)
+    override val pendingConfirmation: StateFlow<ConfirmationPromptUi?> = _pendingConfirmation.asStateFlow()
+
+    private val confirmationLock = Any()
+    private val confirmationTurnIds = linkedMapOf<String, String?>()
 
     init {
         scope.launch {
@@ -2521,12 +2549,56 @@ private class AppPhase1Host(
             is JarvisEvent.ClarificationRequested -> {
                 _lastL0Summary.value = "${event.kind.name}: ${event.textBn}"
             }
+            is JarvisEvent.ConfirmationRequested -> {
+                synchronized(confirmationLock) {
+                    if (confirmationTurnIds.size >= 64) {
+                        val eldest = confirmationTurnIds.keys.firstOrNull()
+                        if (eldest != null) confirmationTurnIds.remove(eldest)
+                    }
+                    confirmationTurnIds[event.proposalId] = envelope.turnId
+                }
+                _pendingConfirmation.value = ConfirmationPromptUi(
+                    proposalId = event.proposalId,
+                    fence = event.fence,
+                    summaryBn = event.summaryBn,
+                    expiresAtMonoMs = event.expiresAtMonoMs,
+                )
+            }
+            is JarvisEvent.ConfirmationGranted -> {
+                if (_pendingConfirmation.value?.proposalId == event.proposalId) {
+                    _pendingConfirmation.value = null
+                }
+            }
+            is JarvisEvent.ConfirmationDenied -> {
+                if (_pendingConfirmation.value?.proposalId == event.proposalId) {
+                    _pendingConfirmation.value = null
+                }
+            }
+            is JarvisEvent.ToolFinished -> {
+                _latestReceipt.value = event.receipt
+                if (_pendingConfirmation.value?.proposalId == event.receipt.proposalId) {
+                    _pendingConfirmation.value = null
+                }
+            }
+            is JarvisEvent.TurnCancelled -> {
+                _pendingConfirmation.value = null
+            }
             JarvisEvent.StopTriggered -> {
                 _lastL0Summary.value = "StopTriggered"
+                _pendingConfirmation.value = null
+            }
+            JarvisEvent.Reset -> {
+                _pendingConfirmation.value = null
+                _latestReceipt.value = null
+                synchronized(confirmationLock) {
+                    confirmationTurnIds.clear()
+                }
             }
             else -> Unit
         }
     }
+
+    override fun currentMonotonicMs(): Long = monotonicClockMs()
 
     override fun onTalkPressed() {
         if (!hasRecordPermission()) {
@@ -2553,5 +2625,37 @@ private class AppPhase1Host(
 
     override fun onPresetTranscript(text: String) {
         eventBus.publish(JarvisEvent.TranscriptReady(text), turnId = UUID.randomUUID().toString())
+    }
+
+    override fun onTypedCommand(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        eventBus.publish(JarvisEvent.TranscriptReady(trimmed), turnId = UUID.randomUUID().toString())
+    }
+
+    override fun onConfirmationAllow(proposalId: String) {
+        val active = _pendingConfirmation.value ?: return
+        if (active.proposalId != proposalId) return
+        val turnId = synchronized(confirmationLock) { confirmationTurnIds[proposalId] }
+        eventBus.publish(
+            JarvisEvent.ConfirmationGranted(
+                proposalId = proposalId,
+                method = ConfirmationMethod.TAP,
+            ),
+            turnId = turnId,
+        )
+    }
+
+    override fun onConfirmationCancel(proposalId: String) {
+        val active = _pendingConfirmation.value ?: return
+        if (active.proposalId != proposalId) return
+        val turnId = synchronized(confirmationLock) { confirmationTurnIds[proposalId] }
+        eventBus.publish(
+            JarvisEvent.ConfirmationDenied(
+                proposalId = proposalId,
+                reason = DenialReason.USER,
+            ),
+            turnId = turnId,
+        )
     }
 }

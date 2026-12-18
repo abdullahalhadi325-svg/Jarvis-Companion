@@ -11,10 +11,10 @@ import kotlinx.coroutines.flow.StateFlow
 fun mapJarvisStateToOrbVisualState(state: JarvisState): OrbVisualState = when (state) {
     JarvisState.Idle -> OrbVisualState.IDLE
     JarvisState.Listening -> OrbVisualState.LISTENING
-    JarvisState.Thinking -> OrbVisualState.THINKING
+    JarvisState.Thinking,
+    JarvisState.Confirming -> OrbVisualState.THINKING
     JarvisState.Speaking -> OrbVisualState.SPEAKING
-    JarvisState.Working,
-    JarvisState.Confirming -> OrbVisualState.WORKING
+    JarvisState.Working -> OrbVisualState.WORKING
     is JarvisState.Error -> OrbVisualState.ERROR
 }
 

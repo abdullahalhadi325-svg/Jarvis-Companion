@@ -20,6 +20,7 @@ data class SpikeModelEntryUi(
     val source: String,
     val hasExpectedSha256: Boolean,
     val status: SpikeModelStatus,
+    val sizeBytes: Long? = null,
 )
 
 data class SpeechSpikeUiState(

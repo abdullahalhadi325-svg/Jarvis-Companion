@@ -18,6 +18,7 @@ import com.hadi.jarvis.companion.ui.theme.JarvisCompanionTheme
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_MODELS = "models"
+private const val ROUTE_DIAGNOSTICS_HUB = "diagnostics_hub"
 private const val ROUTE_SPEECH_SPIKE = "speech_spike"
 private const val ROUTE_ORB_SPIKE = "orb_spike"
 private const val ROUTE_WAKE_MEASURE = "wake_measure"
@@ -65,6 +66,10 @@ private fun JarvisApp(
 ) {
     val navController = rememberNavController()
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val caption by viewModel.caption.collectAsStateWithLifecycle()
+    val voiceLevel by viewModel.voiceLevel.collectAsStateWithLifecycle()
+    val latestReceipt by viewModel.latestReceipt.collectAsStateWithLifecycle()
+    val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val appContext = LocalContext.current.applicationContext
     val speechProvider = appContext as SpeechSpikeHostProvider
     val orbProvider = appContext as OrbSpikeHostProvider
@@ -78,38 +83,54 @@ private fun JarvisApp(
         composable(ROUTE_HOME) {
             HomeScreen(
                 state = state,
+                caption = caption,
+                voiceLevel = voiceLevel,
+                latestReceipt = latestReceipt,
+                pendingConfirmation = pendingConfirmation,
+                orbController = orbProvider.orbSpikeHost.controller,
+                currentMonotonicMs = viewModel::currentMonotonicMs,
                 onTalkClick = viewModel::onTalkToJarvis,
+                onTalkPermissionDenied = viewModel::onTalkPermissionDenied,
+                onStopClick = viewModel::onStopPressed,
+                onSendCommand = viewModel::onTypedCommand,
+                onConfirmationAllow = viewModel::onConfirmationAllow,
+                onConfirmationCancel = viewModel::onConfirmationCancel,
                 onModelsClick = {
                     navController.navigate(ROUTE_MODELS) {
                         launchSingleTop = true
                     }
                 },
-                onSpeechSpikeClick = {
-                    navController.navigate(ROUTE_SPEECH_SPIKE) {
+                onDiagnosticsClick = {
+                    navController.navigate(ROUTE_DIAGNOSTICS_HUB) {
                         launchSingleTop = true
                     }
                 },
-                onOrbClick = {
-                    navController.navigate(ROUTE_ORB_SPIKE) {
-                        launchSingleTop = true
-                    }
-                },
-                onWakeMeasureClick = {
-                    navController.navigate(ROUTE_WAKE_MEASURE) {
-                        launchSingleTop = true
-                    }
-                },
-                onPhase1DiagnosticClick = {
-                    navController.navigate(ROUTE_PHASE1_DIAGNOSTIC) {
-                        launchSingleTop = true
-                    }
-                },
-                onTalkPermissionDenied = viewModel::onTalkPermissionDenied,
             )
         }
         composable(ROUTE_MODELS) {
+            val speechState by speechProvider.speechSpikeHost.state.collectAsStateWithLifecycle()
             ModelsScreen(
+                models = speechState.models,
+                manifestError = speechState.manifestError,
+                onDownloadModel = speechProvider.speechSpikeHost::downloadModel,
+                onImportModel = speechProvider.speechSpikeHost::importModel,
                 onNavigateBack = { navController.popBackStack() },
+            )
+        }
+        composable(ROUTE_DIAGNOSTICS_HUB) {
+            DiagnosticsHubScreen(
+                onNavigateBack = { navController.popBackStack() },
+                onOpenDiagnostic = { screenId ->
+                    val target = when (screenId) {
+                        DiagnosticScreenId.SPEECH_SPIKE -> ROUTE_SPEECH_SPIKE
+                        DiagnosticScreenId.ORB_SPIKE -> ROUTE_ORB_SPIKE
+                        DiagnosticScreenId.WAKE_MEASURE -> ROUTE_WAKE_MEASURE
+                        DiagnosticScreenId.PHASE1_DIAGNOSTIC -> ROUTE_PHASE1_DIAGNOSTIC
+                    }
+                    navController.navigate(target) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable(ROUTE_SPEECH_SPIKE) {

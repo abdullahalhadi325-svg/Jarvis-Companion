@@ -18,6 +18,7 @@ class PackageBoundaryTest {
         "orb",
         "router",
         "tools",
+        "phone",
         "context",
         "profiler",
         "models",
@@ -32,6 +33,7 @@ class PackageBoundaryTest {
     // Explicit internal dependency allowlist:
     // ui -> ui, controller, orb, core
     // controller -> controller, core
+    // tools -> tools, core, phone
     // all other modules -> itself, core
     // core -> core
     private val allowedInternalImports: Map<String, Set<String>> = buildMap {
@@ -41,6 +43,7 @@ class PackageBoundaryTest {
         isolatedModules.forEach { module ->
             put(module, setOf(module, "core"))
         }
+        put("tools", setOf("tools", "core", "phone"))
     }
 
     private val sourceExtensions = setOf("kt", "java")
