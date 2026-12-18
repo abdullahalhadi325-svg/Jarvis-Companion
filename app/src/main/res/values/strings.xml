@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Jarvis Companion</string>
+    <string name="home_subtitle">Local-first modular assistant core</string>
+    <string name="status_label">Status</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_listening">Listening</string>
+    <string name="status_thinking">Thinking</string>
+    <string name="status_speaking">Speaking</string>
+    <string name="status_working">Working</string>
+    <string name="status_error">Error: %1$s</string>
+    <string name="action_talk_to_jarvis">Talk to Jarvis</string>
+    <string name="action_models">Models</string>
+    <string name="models_screen_title">Models</string>
+    <string name="models_empty_title">No models configured</string>
+    <string name="models_empty_body">Your model list is empty.</string>
+    <string name="cd_back">Navigate back</string>
+</resources>
