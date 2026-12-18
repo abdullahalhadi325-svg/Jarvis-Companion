@@ -40,6 +40,8 @@ fun HomeScreen(
     onTalkClick: () -> Unit,
     onModelsClick: () -> Unit,
     onSpeechSpikeClick: () -> Unit,
+    onOrbClick: () -> Unit,
+    onWakeMeasureClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Scaffold(
@@ -134,6 +136,47 @@ fun HomeScreen(
                             text = stringResource(R.string.action_speech_spike),
                             style = MaterialTheme.typography.labelLarge,
                         )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOrbClick,
+                            shape = MaterialTheme.shapes.medium,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("orb_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_orb),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onWakeMeasureClick,
+                            shape = MaterialTheme.shapes.medium,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("wake_measure_button"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_wake_measure),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
                     }
                 }
             }

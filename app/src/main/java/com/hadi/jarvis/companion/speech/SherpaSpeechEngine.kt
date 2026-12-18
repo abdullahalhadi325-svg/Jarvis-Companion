@@ -25,6 +25,7 @@ import com.k2fsa.sherpa.onnx.VadModelConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +33,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal class SherpaSpeechEngine(
@@ -41,6 +44,7 @@ internal class SherpaSpeechEngine(
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nativeLock = Any()
     private val jobLock = Any()
+    private val micMutex = Mutex()
     private var releaseJob: Job? = null
     private var releaseEpoch: Long = 0L
 
@@ -65,88 +69,107 @@ internal class SherpaSpeechEngine(
 
     override suspend fun startKws(
         modelDir: File,
+        keywordsThreshold: Float,
         onEvent: (KwsEngineEvent) -> Unit,
     ) {
-        val startEpoch = snapshotAndAwaitPendingRelease()
-        stopKws()
-        stopVadStt()
+        micMutex.withLock {
+            val startEpoch = snapshotAndAwaitPendingRelease()
+            stopKwsUnlocked()
+            stopVadSttUnlocked()
 
-        val files = resolveTransducerFiles(modelDir)
-        if (files == null) {
-            onEvent(KwsEngineEvent.Failed("Missing KWS transducer files (encoder/decoder/joiner/tokens.txt) in ${modelDir.name}"))
-            return
-        }
+            val files = resolveTransducerFiles(modelDir)
+            if (files == null) {
+                onEvent(KwsEngineEvent.Failed("Missing KWS transducer files (encoder/decoder/joiner/tokens.txt) in ${modelDir.name}"))
+                return
+            }
 
-        val keywordsFile = resolveOrBuildJarvisKeywordsFile(modelDir, files.tokens)
-        if (keywordsFile == null) {
-            onEvent(KwsEngineEvent.Failed("Unable to resolve or build keywords file for 'jarvis' from ${files.tokens.name}"))
-            return
-        }
+            val keywordsFile = resolveOrBuildJarvisKeywordsFile(modelDir, files.tokens)
+            if (keywordsFile == null) {
+                onEvent(KwsEngineEvent.Failed("Unable to resolve or build keywords file for 'jarvis' from ${files.tokens.name}"))
+                return
+            }
 
-        val spotterLoad = withContext(Dispatchers.IO) {
-            runCatching {
-                synchronized(nativeLock) {
-                    val key = "${modelDir.absolutePath}|${keywordsFile.absolutePath}"
-                    val existing = kwsSpotter
-                    if (existing != null && kwsLoadedKey == key) {
-                        LoadedNative(existing, cold = false, loadMs = 0.0)
-                    } else {
-                        existing?.release()
-                        kwsSpotter = null
-                        kwsLoadedKey = null
-                        val startNanos = nanoTimeSource()
-                        val config = KeywordSpotterConfig(
-                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
-                            modelConfig = OnlineModelConfig(
-                                transducer = OnlineTransducerModelConfig(
-                                    encoder = files.encoder.absolutePath,
-                                    decoder = files.decoder.absolutePath,
-                                    joiner = files.joiner.absolutePath,
+            val spotterLoad = withContext(Dispatchers.IO) {
+                runCatching {
+                    synchronized(nativeLock) {
+                        val key = "${modelDir.absolutePath}|${keywordsFile.absolutePath}|$keywordsThreshold"
+                        val existing = kwsSpotter
+                        if (existing != null && kwsLoadedKey == key) {
+                            LoadedNative(existing, cold = false, loadMs = 0.0)
+                        } else {
+                            existing?.release()
+                            kwsSpotter = null
+                            kwsLoadedKey = null
+                            val startNanos = nanoTimeSource()
+                            val config = KeywordSpotterConfig(
+                                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
+                                modelConfig = OnlineModelConfig(
+                                    transducer = OnlineTransducerModelConfig(
+                                        encoder = files.encoder.absolutePath,
+                                        decoder = files.decoder.absolutePath,
+                                        joiner = files.joiner.absolutePath,
+                                    ),
+                                    tokens = files.tokens.absolutePath,
+                                    numThreads = 2,
+                                    debug = false,
+                                    provider = "cpu",
                                 ),
-                                tokens = files.tokens.absolutePath,
-                                numThreads = 2,
-                                debug = false,
-                                provider = "cpu",
-                            ),
-                            maxActivePaths = 4,
-                            keywordsFile = keywordsFile.absolutePath,
-                            keywordsScore = 1.0f,
-                            keywordsThreshold = 0.25f,
-                            numTrailingBlanks = 1,
-                        )
-                        val created = KeywordSpotter(assetManager = null, config = config)
-                        val elapsedMs = (nanoTimeSource() - startNanos) / 1_000_000.0
-                        kwsSpotter = created
-                        kwsLoadedKey = key
-                        LoadedNative(created, cold = true, loadMs = elapsedMs)
+                                maxActivePaths = 4,
+                                keywordsFile = keywordsFile.absolutePath,
+                                keywordsScore = 1.0f,
+                                keywordsThreshold = keywordsThreshold,
+                                numTrailingBlanks = 1,
+                            )
+                            val created = KeywordSpotter(assetManager = null, config = config)
+                            val elapsedMs = (nanoTimeSource() - startNanos) / 1_000_000.0
+                            kwsSpotter = created
+                            kwsLoadedKey = key
+                            LoadedNative(created, cold = true, loadMs = elapsedMs)
+                        }
                     }
                 }
             }
-        }
 
-        val loaded = spotterLoad.getOrElse { error ->
-            onEvent(KwsEngineEvent.Failed("Native KWS load failed: ${error.message ?: error::class.java.simpleName}"))
-            return
-        }
-        onEvent(KwsEngineEvent.ModelLoaded(loaded.cold, loaded.loadMs))
-
-        val abortedByRelease = synchronized(jobLock) {
-            if (releaseEpoch != startEpoch) {
-                true
-            } else {
-                kwsRunning.set(true)
-                kwsJob = engineScope.launch {
-                    runKwsLoop(loaded.instance, onEvent)
-                }
-                false
+            val loaded = spotterLoad.getOrElse { error ->
+                onEvent(KwsEngineEvent.Failed("Native KWS load failed: ${error.message ?: error::class.java.simpleName}"))
+                return
             }
-        }
-        if (abortedByRelease) {
-            onEvent(KwsEngineEvent.Stopped())
+            onEvent(KwsEngineEvent.ModelLoaded(loaded.cold, loaded.loadMs))
+
+            val readySignal = CompletableDeferred<Unit>()
+            val abortedByRelease = synchronized(jobLock) {
+                if (releaseEpoch != startEpoch) {
+                    true
+                } else {
+                    kwsRunning.set(true)
+                    kwsJob = engineScope.launch {
+                        runKwsLoop(
+                            spotter = loaded.instance,
+                            coldLoad = loaded.cold,
+                            loadTimeMs = loaded.loadMs,
+                            readySignal = readySignal,
+                            onEvent = onEvent,
+                        )
+                    }
+                    false
+                }
+            }
+            if (abortedByRelease) {
+                readySignal.complete(Unit)
+                onEvent(KwsEngineEvent.Stopped())
+            } else {
+                readySignal.await()
+            }
         }
     }
 
     override suspend fun stopKws() {
+        micMutex.withLock {
+            stopKwsUnlocked()
+        }
+    }
+
+    private suspend fun stopKwsUnlocked() {
         kwsRunning.set(false)
         val job = synchronized(jobLock) {
             kwsJob.also { kwsJob = null }
@@ -160,127 +183,139 @@ internal class SherpaSpeechEngine(
         minSilenceDurationSec: Float,
         onEvent: (VadSttEngineEvent) -> Unit,
     ) {
-        val startEpoch = snapshotAndAwaitPendingRelease()
-        stopVadStt()
-        stopKws()
+        micMutex.withLock {
+            val startEpoch = snapshotAndAwaitPendingRelease()
+            stopVadSttUnlocked()
+            stopKwsUnlocked()
 
-        val vadModel = findFile(vadDir) { it.name.endsWith(".onnx", ignoreCase = true) }
-        if (vadModel == null) {
-            onEvent(VadSttEngineEvent.Failed("Missing Silero VAD .onnx model in ${vadDir.name}"))
-            return
-        }
+            val vadModel = findFile(vadDir) { it.name.endsWith(".onnx", ignoreCase = true) }
+            if (vadModel == null) {
+                onEvent(VadSttEngineEvent.Failed("Missing Silero VAD .onnx model in ${vadDir.name}"))
+                return
+            }
 
-        val sttFiles = resolveTransducerFiles(sttDir)
-        if (sttFiles == null) {
-            onEvent(VadSttEngineEvent.Failed("Missing STT transducer files (encoder/decoder/joiner/tokens.txt) in ${sttDir.name}"))
-            return
-        }
+            val sttFiles = resolveTransducerFiles(sttDir)
+            if (sttFiles == null) {
+                onEvent(VadSttEngineEvent.Failed("Missing STT transducer files (encoder/decoder/joiner/tokens.txt) in ${sttDir.name}"))
+                return
+            }
 
-        val loadAttempt = withContext(Dispatchers.IO) {
-            runCatching {
-                synchronized(nativeLock) {
-                    val vadKey = "${vadModel.absolutePath}|$minSilenceDurationSec"
-                    val loadedVad = if (vadDetector != null && vadLoadedKey == vadKey) {
-                        LoadedNative(vadDetector!!, cold = false, loadMs = 0.0)
-                    } else {
-                        vadDetector?.release()
-                        vadDetector = null
-                        vadLoadedKey = null
-                        val start = nanoTimeSource()
-                        val config = VadModelConfig(
-                            sileroVadModelConfig = SileroVadModelConfig(
-                                model = vadModel.absolutePath,
-                                threshold = 0.5f,
-                                minSilenceDuration = minSilenceDurationSec,
-                                minSpeechDuration = 0.25f,
-                                windowSize = VAD_WINDOW_SAMPLES,
-                                maxSpeechDuration = 30.0f,
-                            ),
-                            sampleRate = SAMPLE_RATE_HZ,
-                            numThreads = 1,
-                            provider = "cpu",
-                            debug = false,
-                        )
-                        val created = Vad(assetManager = null, config = config)
-                        val elapsedMs = (nanoTimeSource() - start) / 1_000_000.0
-                        vadDetector = created
-                        vadLoadedKey = vadKey
-                        LoadedNative(created, cold = true, loadMs = elapsedMs)
-                    }
-
-                    val sttKey = sttDir.absolutePath
-                    val loadedStt = if (sttRecognizer != null && sttLoadedKey == sttKey) {
-                        LoadedNative(sttRecognizer!!, cold = false, loadMs = 0.0)
-                    } else {
-                        sttRecognizer?.release()
-                        sttRecognizer = null
-                        sttLoadedKey = null
-                        val start = nanoTimeSource()
-                        val config = OnlineRecognizerConfig(
-                            featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
-                            modelConfig = OnlineModelConfig(
-                                transducer = OnlineTransducerModelConfig(
-                                    encoder = sttFiles.encoder.absolutePath,
-                                    decoder = sttFiles.decoder.absolutePath,
-                                    joiner = sttFiles.joiner.absolutePath,
+            val loadAttempt = withContext(Dispatchers.IO) {
+                runCatching {
+                    synchronized(nativeLock) {
+                        val vadKey = "${vadModel.absolutePath}|$minSilenceDurationSec"
+                        val loadedVad = if (vadDetector != null && vadLoadedKey == vadKey) {
+                            LoadedNative(vadDetector!!, cold = false, loadMs = 0.0)
+                        } else {
+                            vadDetector?.release()
+                            vadDetector = null
+                            vadLoadedKey = null
+                            val start = nanoTimeSource()
+                            val config = VadModelConfig(
+                                sileroVadModelConfig = SileroVadModelConfig(
+                                    model = vadModel.absolutePath,
+                                    threshold = 0.5f,
+                                    minSilenceDuration = minSilenceDurationSec,
+                                    minSpeechDuration = 0.25f,
+                                    windowSize = VAD_WINDOW_SAMPLES,
+                                    maxSpeechDuration = 30.0f,
                                 ),
-                                tokens = sttFiles.tokens.absolutePath,
-                                numThreads = 2,
-                                debug = false,
+                                sampleRate = SAMPLE_RATE_HZ,
+                                numThreads = 1,
                                 provider = "cpu",
-                            ),
-                            endpointConfig = EndpointConfig(
-                                rule1 = EndpointRule(false, 2.4f, 0.0f),
-                                rule2 = EndpointRule(true, minSilenceDurationSec, 0.0f),
-                                rule3 = EndpointRule(false, 0.0f, 20.0f),
-                            ),
-                            enableEndpoint = true,
-                            decodingMethod = "greedy_search",
-                            maxActivePaths = 4,
-                        )
-                        val created = OnlineRecognizer(assetManager = null, config = config)
-                        val elapsedMs = (nanoTimeSource() - start) / 1_000_000.0
-                        sttRecognizer = created
-                        sttLoadedKey = sttKey
-                        LoadedNative(created, cold = true, loadMs = elapsedMs)
+                                debug = false,
+                            )
+                            val created = Vad(assetManager = null, config = config)
+                            val elapsedMs = (nanoTimeSource() - start) / 1_000_000.0
+                            vadDetector = created
+                            vadLoadedKey = vadKey
+                            LoadedNative(created, cold = true, loadMs = elapsedMs)
+                        }
+
+                        val sttKey = sttDir.absolutePath
+                        val loadedStt = if (sttRecognizer != null && sttLoadedKey == sttKey) {
+                            LoadedNative(sttRecognizer!!, cold = false, loadMs = 0.0)
+                        } else {
+                            sttRecognizer?.release()
+                            sttRecognizer = null
+                            sttLoadedKey = null
+                            val start = nanoTimeSource()
+                            val config = OnlineRecognizerConfig(
+                                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
+                                modelConfig = OnlineModelConfig(
+                                    transducer = OnlineTransducerModelConfig(
+                                        encoder = sttFiles.encoder.absolutePath,
+                                        decoder = sttFiles.decoder.absolutePath,
+                                        joiner = sttFiles.joiner.absolutePath,
+                                    ),
+                                    tokens = sttFiles.tokens.absolutePath,
+                                    numThreads = 2,
+                                    debug = false,
+                                    provider = "cpu",
+                                ),
+                                endpointConfig = EndpointConfig(
+                                    rule1 = EndpointRule(false, 2.4f, 0.0f),
+                                    rule2 = EndpointRule(true, minSilenceDurationSec, 0.0f),
+                                    rule3 = EndpointRule(false, 0.0f, 20.0f),
+                                ),
+                                enableEndpoint = true,
+                                decodingMethod = "greedy_search",
+                                maxActivePaths = 4,
+                            )
+                            val created = OnlineRecognizer(assetManager = null, config = config)
+                            val elapsedMs = (nanoTimeSource() - start) / 1_000_000.0
+                            sttRecognizer = created
+                            sttLoadedKey = sttKey
+                            LoadedNative(created, cold = true, loadMs = elapsedMs)
+                        }
+
+                        Pair(loadedVad, loadedStt)
                     }
-
-                    Pair(loadedVad, loadedStt)
                 }
             }
-        }
 
-        val (loadedVad, loadedStt) = loadAttempt.getOrElse { error ->
-            onEvent(VadSttEngineEvent.Failed("Native VAD/STT load failed: ${error.message ?: error::class.java.simpleName}"))
-            return
-        }
+            val (loadedVad, loadedStt) = loadAttempt.getOrElse { error ->
+                onEvent(VadSttEngineEvent.Failed("Native VAD/STT load failed: ${error.message ?: error::class.java.simpleName}"))
+                return
+            }
 
-        onEvent(
-            VadSttEngineEvent.ModelsLoaded(
-                vadCold = loadedVad.cold,
-                vadLoadMs = loadedVad.loadMs,
-                sttCold = loadedStt.cold,
-                sttLoadMs = loadedStt.loadMs,
-            ),
-        )
+            onEvent(
+                VadSttEngineEvent.ModelsLoaded(
+                    vadCold = loadedVad.cold,
+                    vadLoadMs = loadedVad.loadMs,
+                    sttCold = loadedStt.cold,
+                    sttLoadMs = loadedStt.loadMs,
+                ),
+            )
 
-        val abortedByRelease = synchronized(jobLock) {
-            if (releaseEpoch != startEpoch) {
-                true
+            val readySignal = CompletableDeferred<Unit>()
+            val abortedByRelease = synchronized(jobLock) {
+                if (releaseEpoch != startEpoch) {
+                    true
+                } else {
+                    vadSttRunning.set(true)
+                    vadSttJob = engineScope.launch {
+                        runVadSttLoop(loadedVad.instance, loadedStt.instance, readySignal, onEvent)
+                    }
+                    false
+                }
+            }
+            if (abortedByRelease) {
+                readySignal.complete(Unit)
+                onEvent(VadSttEngineEvent.Stopped())
             } else {
-                vadSttRunning.set(true)
-                vadSttJob = engineScope.launch {
-                    runVadSttLoop(loadedVad.instance, loadedStt.instance, onEvent)
-                }
-                false
+                readySignal.await()
             }
-        }
-        if (abortedByRelease) {
-            onEvent(VadSttEngineEvent.Stopped())
         }
     }
 
     override suspend fun stopVadStt() {
+        micMutex.withLock {
+            stopVadSttUnlocked()
+        }
+    }
+
+    private suspend fun stopVadSttUnlocked() {
         vadSttRunning.set(false)
         val job = synchronized(jobLock) {
             vadSttJob.also { vadSttJob = null }
@@ -399,6 +434,8 @@ internal class SherpaSpeechEngine(
         job?.cancelAndJoin()
     }
 
+    override fun isMicInUse(): Boolean = kwsRunning.get() || vadSttRunning.get()
+
     override fun releaseAll() {
         kwsRunning.set(false)
         vadSttRunning.set(false)
@@ -496,10 +533,16 @@ internal class SherpaSpeechEngine(
 
     private fun runKwsLoop(
         spotter: KeywordSpotter,
+        coldLoad: Boolean,
+        loadTimeMs: Double,
+        readySignal: CompletableDeferred<Unit>,
         onEvent: (KwsEngineEvent) -> Unit,
     ) {
         var record: AudioRecord? = null
-        var stream = runCatching { spotter.createStream() }.getOrElse { error ->
+        val stream = try {
+            spotter.createStream()
+        } catch (error: Throwable) {
+            readySignal.complete(Unit)
             onEvent(KwsEngineEvent.Failed("KWS stream creation failed: ${error.message ?: error::class.java.simpleName}"))
             return
         }
@@ -507,6 +550,13 @@ internal class SherpaSpeechEngine(
         try {
             record = createAudioRecord(VAD_WINDOW_SAMPLES)
             record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("AudioRecord did not enter RECORDSTATE_RECORDING")
+            }
+
+            onEvent(KwsEngineEvent.ListeningStarted(coldLoad = coldLoad, loadTimeMs = loadTimeMs))
+            readySignal.complete(Unit)
+
             val pcm = ShortArray(VAD_WINDOW_SAMPLES)
             val floats = FloatArray(VAD_WINDOW_SAMPLES)
 
@@ -530,10 +580,14 @@ internal class SherpaSpeechEngine(
 
                 val detected = spotter.getResult(stream).keyword.trim()
                 if (detected.isNotEmpty()) {
+                    val rawNano = nanoTimeSource()
                     onEvent(
                         KwsEngineEvent.KeywordDetected(
                             keyword = detected,
-                            monotonicMs = monotonicMsNow(),
+                            monotonicMs = rawNano / 1_000_000.0,
+                            rawNanoTime = rawNano,
+                            score = null,
+                            scoreNote = KwsEngineEvent.SCORE_UNAVAILABLE_V1_13_8,
                         ),
                     )
                     spotter.reset(stream)
@@ -541,11 +595,14 @@ internal class SherpaSpeechEngine(
             }
             onEvent(KwsEngineEvent.Stopped())
         } catch (ce: CancellationException) {
+            readySignal.complete(Unit)
             onEvent(KwsEngineEvent.Stopped())
             throw ce
         } catch (t: Throwable) {
+            readySignal.complete(Unit)
             onEvent(KwsEngineEvent.Failed(t.message ?: t::class.java.simpleName))
         } finally {
+            readySignal.complete(Unit)
             kwsRunning.set(false)
             runCatching { record?.stop() }
             runCatching { record?.release() }
@@ -556,10 +613,12 @@ internal class SherpaSpeechEngine(
     private fun runVadSttLoop(
         vad: Vad,
         recognizer: OnlineRecognizer,
+        readySignal: CompletableDeferred<Unit>,
         onEvent: (VadSttEngineEvent) -> Unit,
     ) {
         var record: AudioRecord? = null
         val stream = runCatching { recognizer.createStream() }.getOrElse { error ->
+            readySignal.complete(Unit)
             onEvent(VadSttEngineEvent.Failed("STT stream creation failed: ${error.message ?: error::class.java.simpleName}"))
             return
         }
@@ -568,6 +627,7 @@ internal class SherpaSpeechEngine(
             vad.reset()
             record = createAudioRecord(VAD_WINDOW_SAMPLES)
             record.startRecording()
+            readySignal.complete(Unit)
 
             val pcm = ShortArray(VAD_WINDOW_SAMPLES)
             val floats = FloatArray(VAD_WINDOW_SAMPLES)
@@ -643,11 +703,14 @@ internal class SherpaSpeechEngine(
             }
             onEvent(VadSttEngineEvent.Stopped())
         } catch (ce: CancellationException) {
+            readySignal.complete(Unit)
             onEvent(VadSttEngineEvent.Stopped())
             throw ce
         } catch (t: Throwable) {
+            readySignal.complete(Unit)
             onEvent(VadSttEngineEvent.Failed(t.message ?: t::class.java.simpleName))
         } finally {
+            readySignal.complete(Unit)
             vadSttRunning.set(false)
             runCatching { record?.stop() }
             runCatching { record?.release() }

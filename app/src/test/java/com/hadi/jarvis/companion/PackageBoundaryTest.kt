@@ -30,14 +30,14 @@ class PackageBoundaryTest {
     )
 
     // Explicit internal dependency allowlist:
-    // ui -> controller, core
-    // controller -> core
-    // all other modules -> core
-    // core -> (none)
+    // ui -> ui, controller, orb, core
+    // controller -> controller, core
+    // all other modules -> itself, core
+    // core -> core
     private val allowedInternalImports: Map<String, Set<String>> = buildMap {
         put("core", setOf("core"))
         put("controller", setOf("controller", "core"))
-        put("ui", setOf("ui", "controller", "core"))
+        put("ui", setOf("ui", "controller", "orb", "core"))
         isolatedModules.forEach { module ->
             put(module, setOf(module, "core"))
         }

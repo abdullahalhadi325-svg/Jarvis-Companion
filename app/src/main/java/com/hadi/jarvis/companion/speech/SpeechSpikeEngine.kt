@@ -4,9 +4,22 @@ import java.io.File
 
 sealed class KwsEngineEvent {
     data class ModelLoaded(val coldLoad: Boolean, val loadTimeMs: Double) : KwsEngineEvent()
-    data class KeywordDetected(val keyword: String, val monotonicMs: Double) : KwsEngineEvent()
+    data class ListeningStarted(val coldLoad: Boolean, val loadTimeMs: Double) : KwsEngineEvent()
+    data class KeywordDetected(
+        val keyword: String,
+        val monotonicMs: Double,
+        val rawNanoTime: Long = 0L,
+        val score: Float? = null,
+        val scoreNote: String = SCORE_UNAVAILABLE_V1_13_8,
+    ) : KwsEngineEvent()
+
     data class Stopped(val reason: String? = null) : KwsEngineEvent()
     data class Failed(val reason: String) : KwsEngineEvent()
+
+    companion object {
+        const val SCORE_UNAVAILABLE_V1_13_8 = "score: unavailable in v1.13.8 API"
+        const val DEFAULT_KEYWORDS_THRESHOLD = 0.25f
+    }
 }
 
 sealed class VadSttEngineEvent {
@@ -37,6 +50,7 @@ sealed class TtsEngineEvent {
 internal interface SpeechSpikeEngine {
     suspend fun startKws(
         modelDir: File,
+        keywordsThreshold: Float = KwsEngineEvent.DEFAULT_KEYWORDS_THRESHOLD,
         onEvent: (KwsEngineEvent) -> Unit,
     )
 
@@ -59,6 +73,8 @@ internal interface SpeechSpikeEngine {
     )
 
     suspend fun stopTts()
+
+    fun isMicInUse(): Boolean
 
     fun releaseAll()
 }

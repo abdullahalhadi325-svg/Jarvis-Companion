@@ -1,6 +1,8 @@
 # Jarvis Companion
 
-Packet ID: `P0-01`
+Packet ID: `P0-05 + P0-06`
+
+> **Limits**: The transparent orb overlay requires `SYSTEM_ALERT_WINDOW` permission; the manual Orb Spike overlay lives only while the app process is alive and is removed when the Activity is destroyed. Wake listening runs only while explicitly started by the user from the foreground app (with a persistent microphone foreground-service notification); there is no wake-from-killed-app behavior.
 
 ## Build & Test
 
@@ -8,7 +10,7 @@ Packet ID: `P0-01`
 - Release APK: `./gradlew :app:assembleRelease` (requires `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` plus the release keystore; release builds fail if signing credentials are absent)
 - Unit tests: `./gradlew :app:testDebugUnitTest`
 
-## Architecture Summary (10 Lines)
+## Architecture Summary
 
 1. Single Gradle module (`:app`) targeting `com.hadi.jarvis.companion` on `arm64-v8a` (`minSdk 29`, `targetSdk 34`).
 2. `core` defines immutable contracts: `JarvisEvent`, `ToolProposal`, `ToolResult`, `BrainTier`, and `FenceLevel`.
@@ -16,7 +18,7 @@ Packet ID: `P0-01`
 4. `controller` hosts `ConversationController`, consuming `JarvisEvent` and exposing `StateFlow<JarvisState>`.
 5. `JarvisState` models `Idle`, `Listening`, `Thinking`, `Speaking`, `Working`, and `Error(message)`.
 6. Fourteen isolated domain packages (`audio`, `speech`, `orb`, `router`, `tools`, `context`, `profiler`, `models`, `online`, `ledger`, `proactive`, `document`, `diagnostics`, `sync`) declare clear responsibilities.
-7. Allowed internal imports follow `ui -> controller -> core`, every other module -> `core` only, and `core` -> nothing internal.
-8. `ui` renders Material 3 Compose screens (`HomeScreen`, `ModelsScreen`) driven by `JarvisCompanionTheme` tokens (`#0A0A0B` background, `#A3E635` accent).
-9. `PackageBoundaryTest` enforces the `ui -> controller -> core` and `module -> core` allowlist on every test run.
-10. No permissions, background services, backup, networking, databases, or ML runtimes are included in `P0-01`.
+7. Allowed internal imports follow `ui -> controller/orb -> core`, `controller -> core`, every other module -> `core` only, and `core` -> nothing internal. Modules are joined only in `JarvisApplication`.
+8. `orb` ports the approved GLSL ES 1.00 particle orb shader to `GLSurfaceView` ES 2.0 (FULL/LIGHT tiers, notch entrance animation, `WindowManager` transparent overlay, frame-budget collector).
+9. `speech` hosts `SherpaSpeechEngine` and `WakeListeningService` (user-started microphone FGS for wake measurement, mutually exclusive with Speech Spike).
+10. `diagnostics` persists append-only `JourneyLog` JSONL records (no audio, no transcripts) and computes `WakeStats`.

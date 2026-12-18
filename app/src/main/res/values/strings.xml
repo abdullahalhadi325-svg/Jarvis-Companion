@@ -38,4 +38,8 @@
     <string name="action_share">Share</string>
     <string name="action_clear">Clear</string>
     <string name="cd_back">Navigate back</string>
+    <string name="action_orb">Orb Spike</string>
+    <string name="action_wake_measure">Wake Measure</string>
+    <string name="orb_spike_title">Orb Spike</string>
+    <string name="wake_measure_title">Wake Measure</string>
 </resources>

@@ -12,21 +12,49 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.hadi.jarvis.companion.orb.CutoutRectPx
+import com.hadi.jarvis.companion.orb.DisplayCutoutCache
 import com.hadi.jarvis.companion.ui.theme.JarvisCompanionTheme
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_MODELS = "models"
 private const val ROUTE_SPEECH_SPIKE = "speech_spike"
+private const val ROUTE_ORB_SPIKE = "orb_spike"
+private const val ROUTE_WAKE_MEASURE = "wake_measure"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        window.decorView.setOnApplyWindowInsetsListener { _, insets ->
+            val cutout = insets.displayCutout
+            if (cutout != null) {
+                val mapped = cutout.boundingRects.map { rect ->
+                    CutoutRectPx(rect.left, rect.top, rect.right, rect.bottom)
+                }
+                DisplayCutoutCache.updateFromBoundingRects(mapped)
+            } else {
+                DisplayCutoutCache.updateFromBoundingRects(emptyList())
+            }
+            insets
+        }
+
         setContent {
             JarvisCompanionTheme {
                 JarvisApp()
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            (applicationContext as? OrbSpikeHostProvider)
+                ?.orbSpikeHost
+                ?.controller
+                ?.hideManualOverlayIfOwnedByActivity("activity_destroyed")
+        }
+        super.onDestroy()
     }
 }
 
@@ -36,7 +64,10 @@ private fun JarvisApp(
 ) {
     val navController = rememberNavController()
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val hostProvider = LocalContext.current.applicationContext as SpeechSpikeHostProvider
+    val appContext = LocalContext.current.applicationContext
+    val speechProvider = appContext as SpeechSpikeHostProvider
+    val orbProvider = appContext as OrbSpikeHostProvider
+    val wakeProvider = appContext as WakeMeasureHostProvider
 
     NavHost(
         navController = navController,
@@ -56,6 +87,16 @@ private fun JarvisApp(
                         launchSingleTop = true
                     }
                 },
+                onOrbClick = {
+                    navController.navigate(ROUTE_ORB_SPIKE) {
+                        launchSingleTop = true
+                    }
+                },
+                onWakeMeasureClick = {
+                    navController.navigate(ROUTE_WAKE_MEASURE) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable(ROUTE_MODELS) {
@@ -65,7 +106,19 @@ private fun JarvisApp(
         }
         composable(ROUTE_SPEECH_SPIKE) {
             SpeechSpikeScreen(
-                host = hostProvider.speechSpikeHost,
+                host = speechProvider.speechSpikeHost,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+        composable(ROUTE_ORB_SPIKE) {
+            OrbSpikeScreen(
+                host = orbProvider.orbSpikeHost,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+        composable(ROUTE_WAKE_MEASURE) {
+            WakeMeasureScreen(
+                host = wakeProvider.wakeMeasureHost,
                 onNavigateBack = { navController.popBackStack() },
             )
         }
