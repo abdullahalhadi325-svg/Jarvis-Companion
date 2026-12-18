@@ -5,7 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 
 private val JarvisColorScheme = darkColorScheme(
-    primary = JarvisColors.AccentLime,
+    primary = JarvisColors.AccentGold,
     onPrimary = JarvisColors.OnAccent,
     secondary = JarvisColors.SurfaceElevated,
     onSecondary = JarvisColors.TextPrimary,

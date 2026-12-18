@@ -18,7 +18,7 @@ object JarvisColors {
     val Outline = Color(0xFF27272A)
     val OutlineStrong = Color(0xFF3F3F46)
 
-    val AccentLime = Color(0xFFA3E635)
+    val AccentGold = Color(0xFFF2B544) // orb-matched warm gold
     val OnAccent = Color(0xFF0A0A0B)
 
     val TextPrimary = Color(0xFFFFFFFF)

@@ -47,11 +47,11 @@ object OrbStateTable {
             voiceGain = 0.0f,
         ),
         OrbVisualState.LISTENING to OrbStateParams(
-            glow = 1.00f,
-            beatAmp = 0.80f,
+            glow = 1.15f,
+            beatAmp = 1.05f,
             beatRate = 0.90f,
             swirl = 1.00f,
-            voiceGain = 1.0f,
+            voiceGain = 1.35f,
         ),
         OrbVisualState.THINKING to OrbStateParams(
             glow = 0.95f,
@@ -61,11 +61,11 @@ object OrbStateTable {
             voiceGain = 0.0f,
         ),
         OrbVisualState.SPEAKING to OrbStateParams(
-            glow = 1.08f,
-            beatAmp = 0.85f,
+            glow = 1.25f,
+            beatAmp = 1.10f,
             beatRate = 0.90f,
             swirl = 1.15f,
-            voiceGain = 1.15f,
+            voiceGain = 1.50f,
         ),
         OrbVisualState.WORKING to OrbStateParams(
             glow = 0.90f,
@@ -116,9 +116,9 @@ object OrbCaptions {
 }
 
 object OrbDynamics {
-    const val ATTACK_COEFF_60FPS = 0.35
-    const val RELEASE_COEFF_60FPS = 0.08
-    const val MAX_EFFECTIVE_VOICE = 1.15f
+    const val ATTACK_COEFF_60FPS = 0.55
+    const val RELEASE_COEFF_60FPS = 0.14
+    const val MAX_EFFECTIVE_VOICE = 1.50f
     const val STATE_TRANSITION_MS = 250.0
     const val ENTRANCE_DURATION_MS = 300.0
     const val ENTRANCE_START_SCALE = 0.10f
@@ -140,7 +140,7 @@ object OrbDynamics {
     }
 
     fun effectiveVoice(smoothedVoice: Float, voiceGain: Float): Float =
-        (smoothedVoice * voiceGain).coerceIn(0f, MAX_EFFECTIVE_VOICE)
+        (smoothedVoice.coerceIn(0f, 1f).pow(0.65f) * voiceGain).coerceIn(0f, MAX_EFFECTIVE_VOICE)
 
     fun advanceRealClockSeconds(realElapsedSeconds: Double, dtSeconds: Double): Double =
         realElapsedSeconds + dtSeconds.coerceAtLeast(0.0)

@@ -9,13 +9,13 @@ import org.junit.Test
 class OrbDynamicsTest {
 
     @Test
-    fun `voice smoothing at 60 fps matches exact attack 0_35 and release 0_08 coefficients`() {
+    fun `voice smoothing at 60 fps matches exact attack 0_55 and release 0_14 coefficients`() {
         val dt60 = 1.0 / 60.0
         val attacked = OrbDynamics.smoothVoiceStep(current = 0f, target = 1f, dtSeconds = dt60)
-        assertEquals(0.35f, attacked, 1e-5f)
+        assertEquals(0.55f, attacked, 1e-5f)
 
         val released = OrbDynamics.smoothVoiceStep(current = 1f, target = 0f, dtSeconds = dt60)
-        assertEquals(0.92f, released, 1e-5f)
+        assertEquals(0.86f, released, 1e-5f)
     }
 
     @Test

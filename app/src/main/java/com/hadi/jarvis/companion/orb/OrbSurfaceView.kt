@@ -574,7 +574,8 @@ class OrbSurfaceView(
 
                 when (animPhase) {
                     AnimPhase.IDLE_STEADY -> {
-                        scaleOut = 1f
+                        // Audio-reactive beat: orb visibly swells with each syllable's volume.
+                        scaleOut = 1f + 0.07f * uVoiceVal
                         alphaOut = 1f
                         offXOut = 0f
                         offYOut = 0f
