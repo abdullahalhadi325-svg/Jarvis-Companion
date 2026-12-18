@@ -1,18 +1,21 @@
 package com.hadi.jarvis.companion.ui
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
-import com.hadi.jarvis.companion.controller.ConversationController
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import com.hadi.jarvis.companion.controller.JarvisState
-import com.hadi.jarvis.companion.core.JarvisEvent
 import kotlinx.coroutines.flow.StateFlow
 
-class JarvisViewModel : ViewModel() {
-    private val controller = ConversationController(scope = viewModelScope)
+class JarvisViewModel(application: Application) : AndroidViewModel(application) {
+    private val host: JarvisPhase1Host =
+        (application as JarvisPhase1HostProvider).phase1Host
 
-    val state: StateFlow<JarvisState> = controller.state
+    val state: StateFlow<JarvisState> = host.controllerState
 
     fun onTalkToJarvis() {
-        controller.onEvent(JarvisEvent.TalkTriggered)
+        host.onTalkPressed()
+    }
+
+    fun onTalkPermissionDenied() {
+        host.onTalkPermissionDenied()
     }
 }

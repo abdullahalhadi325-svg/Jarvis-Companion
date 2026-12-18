@@ -7,6 +7,7 @@
     <string name="status_thinking">Thinking</string>
     <string name="status_speaking">Speaking</string>
     <string name="status_working">Working</string>
+    <string name="status_confirming">Confirming</string>
     <string name="status_error">Error: %1$s</string>
     <string name="action_talk_to_jarvis">Talk to Jarvis</string>
     <string name="action_models">Models</string>
@@ -42,4 +43,6 @@
     <string name="action_wake_measure">Wake Measure</string>
     <string name="orb_spike_title">Orb Spike</string>
     <string name="wake_measure_title">Wake Measure</string>
+    <string name="action_phase1_diagnostic">Phase 1 Diagnostic</string>
+    <string name="phase1_diagnostic_title">Phase 1 Diagnostic</string>
 </resources>

@@ -9,7 +9,18 @@ import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
+import com.hadi.jarvis.companion.audio.AndroidAudioFrameSource
+import com.hadi.jarvis.companion.audio.AudioFrameSource
+import com.hadi.jarvis.companion.audio.AudioPipeline
+import com.hadi.jarvis.companion.audio.AudioStartResult
+import com.hadi.jarvis.companion.controller.ConversationController
+import com.hadi.jarvis.companion.controller.InMemoryJourneyLog
+import com.hadi.jarvis.companion.controller.JarvisEventBus
+import com.hadi.jarvis.companion.controller.JarvisState
+import com.hadi.jarvis.companion.core.EventBus
+import com.hadi.jarvis.companion.core.JarvisEvent
 import com.hadi.jarvis.companion.diagnostics.BatteryRunKind
 import com.hadi.jarvis.companion.diagnostics.ColdWarm
 import com.hadi.jarvis.companion.diagnostics.JourneyEventType
@@ -24,6 +35,8 @@ import com.hadi.jarvis.companion.models.ModelManifestLoader
 import com.hadi.jarvis.companion.orb.OrbMeasurementSink
 import com.hadi.jarvis.companion.orb.OrbOverlayController
 import com.hadi.jarvis.companion.orb.OrbSurfaceView
+import com.hadi.jarvis.companion.router.L0BusAdapter
+import com.hadi.jarvis.companion.router.L0RuleEngine
 import com.hadi.jarvis.companion.speech.KwsEngineEvent
 import com.hadi.jarvis.companion.speech.ModelAcquisitionResult
 import com.hadi.jarvis.companion.speech.ModelStorageManager
@@ -39,6 +52,9 @@ import com.hadi.jarvis.companion.speech.WakeListeningService
 import com.hadi.jarvis.companion.speech.WakeServiceCallbacks
 import com.hadi.jarvis.companion.ui.BatteryKindUi
 import com.hadi.jarvis.companion.ui.BatterySnapshotUi
+import com.hadi.jarvis.companion.ui.JarvisPhase1Host
+import com.hadi.jarvis.companion.ui.JarvisPhase1HostProvider
+import com.hadi.jarvis.companion.ui.JourneyEntryUi
 import com.hadi.jarvis.companion.ui.OrbSpikeHost
 import com.hadi.jarvis.companion.ui.OrbSpikeHostProvider
 import com.hadi.jarvis.companion.ui.SpeechSpikeHost
@@ -55,9 +71,11 @@ import com.hadi.jarvis.companion.ui.WakeMeasureUiState
 import com.hadi.jarvis.companion.ui.WakeModeUi
 import com.hadi.jarvis.companion.ui.WakeReadinessUi
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,13 +86,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 class JarvisApplication :
     Application(),
     SpeechSpikeHostProvider,
     OrbSpikeHostProvider,
     WakeMeasureHostProvider,
-    WakeListeningControllerProvider {
+    WakeListeningControllerProvider,
+    JarvisPhase1HostProvider {
 
     override lateinit var speechSpikeHost: SpeechSpikeHost
         private set
@@ -86,6 +106,9 @@ class JarvisApplication :
         private set
 
     override lateinit var wakeListeningController: WakeListeningController
+        private set
+
+    override lateinit var phase1Host: JarvisPhase1Host
         private set
 
     override fun onCreate() {
@@ -108,6 +131,15 @@ class JarvisApplication :
         lateinit var speechCoordinator: AppSpeechSpikeCoordinator
         lateinit var wakeCoordinator: AppWakeMeasureCoordinator
         lateinit var listeningCtrl: AppWakeListeningController
+        lateinit var phase1AudioPipeline: AudioPipeline
+
+        val stopPhase1TalkInsideArbiter: (String) -> Unit = { takeoverReasonBn ->
+            phase1AudioPipeline.stopForExternalTakeover(takeoverReasonBn)
+            if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK) {
+                micArbiter.ownerKind = MicOwnerKind.NONE
+                micArbiter.ownerToken = 0L
+            }
+        }
 
         listeningCtrl = AppWakeListeningController(
             appContext = this,
@@ -116,7 +148,10 @@ class JarvisApplication :
             speechEngine = speechEngine,
             measurementLog = measurementLog,
             onStopSpikeMicInsideQueue = {
-                speechCoordinator.stopSpikeMicInsideArbiter()
+                speechCoordinator.stopSpikeMicInsideArbiter("Stopped: Wake Measure acquired microphone")
+            },
+            onStopPhase1TalkInsideQueue = {
+                stopPhase1TalkInsideArbiter("Wake Measure মাইক্রোফোন ব্যবহার করছে।")
             },
         )
         wakeListeningController = listeningCtrl
@@ -138,6 +173,9 @@ class JarvisApplication :
                     )
                 }
             },
+            stopPhase1TalkInsideQueue = {
+                stopPhase1TalkInsideArbiter("Speech Spike মাইক্রোফোন ব্যবহার করছে।")
+            },
         )
         speechSpikeHost = speechCoordinator
 
@@ -156,6 +194,69 @@ class JarvisApplication :
             measurementLog = measurementLog,
         )
         wakeMeasureHost = wakeCoordinator
+
+        val phase1Scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val phase1JourneyLog = InMemoryJourneyLog(capacity = InMemoryJourneyLog.DEFAULT_CAPACITY)
+        val phase1Bus = JarvisEventBus(
+            scope = phase1Scope,
+            dispatcher = Dispatchers.Default,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+            journeyLog = phase1JourneyLog,
+        )
+        val phase1Controller = ConversationController(
+            scope = phase1Scope,
+            eventBus = phase1Bus,
+            journeyLog = phase1JourneyLog,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+        )
+        val rawAudioSource = AndroidAudioFrameSource(this)
+        val arbitratedAudioSource = ArbitratedAudioFrameSource(
+            delegate = rawAudioSource,
+            micArbiter = micArbiter,
+            measurementLog = measurementLog,
+            stopSpikeInsideArbiter = {
+                speechCoordinator.stopSpikeMicInsideArbiter("Stopped: Talk acquired microphone")
+            },
+            stopWakeInsideArbiter = {
+                val activeGen = listeningCtrl.stopForExternalTakeoverInsideArbiter(
+                    "Wake listening stopped because Talk requested the microphone.",
+                )
+                if (activeGen > 0L) {
+                    wakeCoordinator.onExternalTakeoverStoppedInsideArbiter(
+                        reason = "Wake listening stopped because Talk requested the microphone.",
+                        targetGeneration = activeGen,
+                    )
+                }
+            },
+        )
+        phase1AudioPipeline = AudioPipeline(
+            eventBus = phase1Bus,
+            frameSource = arbitratedAudioSource,
+            journeyLog = phase1JourneyLog,
+            consumerScope = phase1Scope,
+            consumerDispatcher = Dispatchers.Default,
+            monotonicClockMs = SystemClock::elapsedRealtime,
+        )
+        val phase1L0Adapter = L0BusAdapter(
+            engine = L0RuleEngine(
+                journeyLog = phase1JourneyLog,
+                monotonicClockMs = SystemClock::elapsedRealtime,
+            ),
+            eventBus = phase1Bus,
+        )
+        val appPhase1Host = AppPhase1Host(
+            scope = phase1Scope,
+            eventBus = phase1Bus,
+            controller = phase1Controller,
+            audioPipeline = phase1AudioPipeline,
+            journeyLog = phase1JourneyLog,
+            hasRecordPermission = rawAudioSource::hasRecordPermission,
+        )
+        phase1Controller.attachToBus()
+        phase1AudioPipeline.attachToBus()
+        phase1L0Adapter.attachToBus()
+        appPhase1Host.attachToBus()
+        phase1Host = appPhase1Host
     }
 }
 
@@ -164,12 +265,16 @@ private enum class MicOwnerKind {
     SPIKE_KWS,
     SPIKE_VAD_STT,
     WAKE,
+    PHASE1_TALK,
 }
 
 private class AppMicArbiter {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val queue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val tokenGenerator = AtomicLong(0L)
+
+    @Volatile
+    private var arbiterThread: Thread? = null
 
     @Volatile
     var ownerKind: MicOwnerKind = MicOwnerKind.NONE
@@ -180,10 +285,15 @@ private class AppMicArbiter {
     init {
         scope.launch {
             for (task in queue) {
-                runCatching { task() }
-                    .onFailure { err ->
-                        Log.e("JarvisMicArbiter", "Serialized mic task failed", err)
-                    }
+                arbiterThread = Thread.currentThread()
+                try {
+                    runCatching { task() }
+                        .onFailure { err ->
+                            Log.e("JarvisMicArbiter", "Serialized mic task failed", err)
+                        }
+                } finally {
+                    arbiterThread = null
+                }
             }
         }
     }
@@ -192,6 +302,91 @@ private class AppMicArbiter {
 
     fun enqueue(task: suspend () -> Unit) {
         queue.trySend(task)
+    }
+
+    fun <T> runInArbiter(block: suspend () -> T): T {
+        if (Thread.currentThread() === arbiterThread) {
+            return runBlocking { block() }
+        }
+        val deferred = CompletableDeferred<T>()
+        queue.trySend {
+            try {
+                deferred.complete(block())
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+            }
+        }
+        return runBlocking { deferred.await() }
+    }
+}
+
+private class ArbitratedAudioFrameSource(
+    private val delegate: AudioFrameSource,
+    private val micArbiter: AppMicArbiter,
+    private val measurementLog: MeasurementLog,
+    private val stopSpikeInsideArbiter: suspend () -> Unit,
+    private val stopWakeInsideArbiter: suspend () -> Unit,
+) : AudioFrameSource {
+
+    @Volatile
+    private var activeToken: Long = 0L
+
+    override fun hasRecordPermission(): Boolean = delegate.hasRecordPermission()
+
+    override fun start(
+        onFrame: (ShortArray) -> Unit,
+        onFailure: (String) -> Unit,
+    ): AudioStartResult {
+        if (!delegate.hasRecordPermission()) {
+            return AudioStartResult.Failed(
+                reasonBn = AndroidAudioFrameSource.REASON_NO_PERMISSION_BN,
+                detail = "permission_denied",
+            )
+        }
+        return micArbiter.runInArbiter {
+            when (micArbiter.ownerKind) {
+                MicOwnerKind.WAKE -> {
+                    measurementLog.log("MIC_EXCL", "Stopping Wake Measure service before starting Talk")
+                    stopWakeInsideArbiter()
+                }
+                MicOwnerKind.SPIKE_KWS, MicOwnerKind.SPIKE_VAD_STT -> {
+                    measurementLog.log("MIC_EXCL", "Stopping Speech Spike before starting Talk")
+                    stopSpikeInsideArbiter()
+                }
+                MicOwnerKind.PHASE1_TALK -> {
+                    delegate.stop()
+                    micArbiter.ownerKind = MicOwnerKind.NONE
+                    micArbiter.ownerToken = 0L
+                    activeToken = 0L
+                }
+                MicOwnerKind.NONE -> Unit
+            }
+
+            val token = micArbiter.nextToken()
+            micArbiter.ownerKind = MicOwnerKind.PHASE1_TALK
+            micArbiter.ownerToken = token
+            activeToken = token
+
+            val result = delegate.start(onFrame, onFailure)
+            if (result is AudioStartResult.Failed && micArbiter.ownerToken == token) {
+                micArbiter.ownerKind = MicOwnerKind.NONE
+                micArbiter.ownerToken = 0L
+                activeToken = 0L
+            }
+            result
+        }
+    }
+
+    override fun stop() {
+        micArbiter.runInArbiter {
+            delegate.stop()
+            val token = activeToken
+            if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK && micArbiter.ownerToken == token) {
+                micArbiter.ownerKind = MicOwnerKind.NONE
+                micArbiter.ownerToken = 0L
+                activeToken = 0L
+            }
+        }
     }
 }
 
@@ -202,6 +397,7 @@ private class AppSpeechSpikeCoordinator(
     private val speechEngine: SpeechSpikeEngine,
     private val measurementLog: MeasurementLog,
     private val stopWakeForTakeoverInsideQueue: suspend () -> Unit,
+    private val stopPhase1TalkInsideQueue: (String) -> Unit,
 ) : SpeechSpikeHost {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -223,7 +419,7 @@ private class AppSpeechSpikeCoordinator(
         loadInitialManifest()
     }
 
-    suspend fun stopSpikeMicInsideArbiter() {
+    suspend fun stopSpikeMicInsideArbiter(reason: String = "Stopped: Wake Measure acquired microphone") {
         desiredSpikeMicToken = 0L
         val hadSpikeMic = micArbiter.ownerKind == MicOwnerKind.SPIKE_KWS ||
             micArbiter.ownerKind == MicOwnerKind.SPIKE_VAD_STT ||
@@ -239,13 +435,13 @@ private class AppSpeechSpikeCoordinator(
             micArbiter.ownerToken = 0L
         }
         if (hadSpikeMic) {
-            measurementLog.log("MIC_EXCL", "Stopped Speech Spike microphone session because Wake Measure started listening")
+            measurementLog.log("MIC_EXCL", reason)
             _state.update {
                 it.copy(
                     kwsRunning = false,
                     vadSttRunning = false,
-                    kwsError = if (it.kwsRunning) "Stopped: Wake Measure acquired microphone" else it.kwsError,
-                    vadSttError = if (it.vadSttRunning) "Stopped: Wake Measure acquired microphone" else it.vadSttError,
+                    kwsError = if (it.kwsRunning) reason else it.kwsError,
+                    vadSttError = if (it.vadSttRunning) reason else it.vadSttError,
                 )
             }
         }
@@ -367,6 +563,9 @@ private class AppSpeechSpikeCoordinator(
             if (micArbiter.ownerKind == MicOwnerKind.WAKE) {
                 measurementLog.log("MIC_EXCL", "Stopping Wake Measure service before starting Speech Spike KWS")
                 stopWakeForTakeoverInsideQueue()
+            } else if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK) {
+                measurementLog.log("MIC_EXCL", "Stopping Talk audio capture before starting Speech Spike KWS")
+                stopPhase1TalkInsideQueue("Speech Spike KWS মাইক্রোফোন ব্যবহার করছে।")
             } else if (micArbiter.ownerKind == MicOwnerKind.SPIKE_VAD_STT) {
                 runCatching { speechEngine.stopVadStt() }
             }
@@ -482,6 +681,9 @@ private class AppSpeechSpikeCoordinator(
             if (micArbiter.ownerKind == MicOwnerKind.WAKE) {
                 measurementLog.log("MIC_EXCL", "Stopping Wake Measure service before starting Speech Spike VAD+STT")
                 stopWakeForTakeoverInsideQueue()
+            } else if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK) {
+                measurementLog.log("MIC_EXCL", "Stopping Talk audio capture before starting Speech Spike VAD+STT")
+                stopPhase1TalkInsideQueue("Speech Spike VAD+STT মাইক্রোফোন ব্যবহার করছে।")
             } else if (micArbiter.ownerKind == MicOwnerKind.SPIKE_KWS) {
                 runCatching { speechEngine.stopKws() }
             }
@@ -744,6 +946,7 @@ private class AppWakeListeningController(
     private val speechEngine: SpeechSpikeEngine,
     private val measurementLog: MeasurementLog,
     private val onStopSpikeMicInsideQueue: suspend () -> Unit,
+    private val onStopPhase1TalkInsideQueue: () -> Unit,
 ) : WakeListeningController {
 
     private val callbacks = LinkedHashSet<WakeServiceCallbacks>()
@@ -828,6 +1031,9 @@ private class AppWakeListeningController(
 
             if (micArbiter.ownerKind == MicOwnerKind.SPIKE_KWS || micArbiter.ownerKind == MicOwnerKind.SPIKE_VAD_STT) {
                 onStopSpikeMicInsideQueue()
+            } else if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK) {
+                measurementLog.log("MIC_EXCL", "Stopping Talk audio capture before starting Wake Measure")
+                onStopPhase1TalkInsideQueue()
             } else if (micArbiter.ownerKind == MicOwnerKind.WAKE) {
                 activeLoopToken = 0L
                 runCatching { speechEngine.stopKws() }
@@ -2248,5 +2454,104 @@ private class AppWakeMeasureCoordinator(
         WakeEnvironment.FAR -> WakeEnvUi.FAR
         WakeEnvironment.NOISY -> WakeEnvUi.NOISY
         WakeEnvironment.POCKET -> WakeEnvUi.POCKET
+    }
+}
+
+private class AppPhase1Host(
+    scope: CoroutineScope,
+    private val eventBus: JarvisEventBus,
+    controller: ConversationController,
+    audioPipeline: AudioPipeline,
+    journeyLog: InMemoryJourneyLog,
+    private val hasRecordPermission: () -> Boolean,
+) : JarvisPhase1Host {
+
+    override val controllerState: StateFlow<JarvisState> = controller.state
+    override val audioRunning: StateFlow<Boolean> = audioPipeline.isRunning
+    override val droppedFrameCount: StateFlow<Long> = audioPipeline.droppedFrameCount
+    override val busDroppedCount: StateFlow<Long> = eventBus.droppedCountFlow
+
+    private val _caption = MutableStateFlow("")
+    override val caption: StateFlow<String> = _caption.asStateFlow()
+
+    private val _voiceLevel = MutableStateFlow(0f)
+    override val voiceLevel: StateFlow<Float> = _voiceLevel.asStateFlow()
+
+    private val _echoNoiseStatus = MutableStateFlow("AEC: UNKNOWN | NS: UNKNOWN | AGC: UNKNOWN")
+    override val echoNoiseStatus: StateFlow<String> = _echoNoiseStatus.asStateFlow()
+
+    private val _lastL0Summary = MutableStateFlow("None yet")
+    override val lastL0Summary: StateFlow<String> = _lastL0Summary.asStateFlow()
+
+    private val _recentJourneyEntries = MutableStateFlow<List<JourneyEntryUi>>(emptyList())
+    override val recentJourneyEntries: StateFlow<List<JourneyEntryUi>> = _recentJourneyEntries.asStateFlow()
+
+    init {
+        scope.launch {
+            audioPipeline.effectsStatus.collect { status ->
+                _echoNoiseStatus.value =
+                    "AEC: ${status.aecStatus.name} | NS: ${status.nsStatus.name} | AGC: ${status.agcStatus.name}"
+            }
+        }
+        scope.launch {
+            journeyLog.entries.collect { entries ->
+                _recentJourneyEntries.value = entries
+                    .takeLast(30)
+                    .reversed()
+                    .map { JourneyEntryUi(monotonicMs = it.monotonicMs, kind = it.kind) }
+            }
+        }
+    }
+
+    fun attachToBus(): AutoCloseable = eventBus.subscribe { envelope ->
+        when (val event = envelope.event) {
+            is JarvisEvent.CaptionChanged -> {
+                _caption.value = event.textBn
+            }
+            is JarvisEvent.VoiceLevelChanged -> {
+                if (audioRunning.value || event.level == 0f) {
+                    _voiceLevel.value = event.level.coerceIn(0f, 1f)
+                }
+            }
+            is JarvisEvent.ToolProposed -> {
+                val p = event.proposal
+                val paramsText = if (p.params.isEmpty()) "{}" else p.params.toString()
+                _lastL0Summary.value = "${p.tool} $paramsText [${p.source.name}]"
+            }
+            is JarvisEvent.ClarificationRequested -> {
+                _lastL0Summary.value = "${event.kind.name}: ${event.textBn}"
+            }
+            JarvisEvent.StopTriggered -> {
+                _lastL0Summary.value = "StopTriggered"
+            }
+            else -> Unit
+        }
+    }
+
+    override fun onTalkPressed() {
+        if (!hasRecordPermission()) {
+            onTalkPermissionDenied()
+            return
+        }
+        eventBus.publish(JarvisEvent.TalkTriggered, turnId = UUID.randomUUID().toString())
+    }
+
+    override fun onTalkPermissionDenied() {
+        eventBus.publish(
+            JarvisEvent.AudioFailed(AndroidAudioFrameSource.REASON_NO_PERMISSION_BN),
+            turnId = null,
+        )
+        eventBus.publish(
+            JarvisEvent.FaultOccurred(AndroidAudioFrameSource.REASON_NO_PERMISSION_BN),
+            turnId = null,
+        )
+    }
+
+    override fun onStopPressed() {
+        eventBus.publish(JarvisEvent.StopTriggered, turnId = null)
+    }
+
+    override fun onPresetTranscript(text: String) {
+        eventBus.publish(JarvisEvent.TranscriptReady(text), turnId = UUID.randomUUID().toString())
     }
 }

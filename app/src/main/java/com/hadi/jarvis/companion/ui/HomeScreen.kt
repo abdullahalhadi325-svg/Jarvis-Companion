@@ -1,5 +1,9 @@
 package com.hadi.jarvis.companion.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,9 +31,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.hadi.jarvis.companion.R
 import com.hadi.jarvis.companion.controller.JarvisState
 import com.hadi.jarvis.companion.ui.theme.JarvisSpacing
@@ -42,8 +48,21 @@ fun HomeScreen(
     onSpeechSpikeClick: () -> Unit,
     onOrbClick: () -> Unit,
     onWakeMeasureClick: () -> Unit,
+    onPhase1DiagnosticClick: () -> Unit = {},
+    onTalkPermissionDenied: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val talkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            onTalkClick()
+        } else {
+            onTalkPermissionDenied()
+        }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -85,7 +104,17 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
                     ) {
                         Button(
-                            onClick = onTalkClick,
+                            onClick = {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    onTalkClick()
+                                } else {
+                                    talkPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
                             shape = MaterialTheme.shapes.medium,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.primary,
@@ -178,6 +207,24 @@ fun HomeScreen(
                             )
                         }
                     }
+
+                    OutlinedButton(
+                        onClick = onPhase1DiagnosticClick,
+                        shape = MaterialTheme.shapes.medium,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("phase1_diagnostic_button"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_phase1_diagnostic),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
         }
@@ -191,7 +238,8 @@ private fun StatusRow(state: JarvisState) {
         JarvisState.Listening,
         JarvisState.Thinking,
         JarvisState.Speaking,
-        JarvisState.Working -> MaterialTheme.colorScheme.primary
+        JarvisState.Working,
+        JarvisState.Confirming -> MaterialTheme.colorScheme.primary
         is JarvisState.Error -> MaterialTheme.colorScheme.error
     }
 
@@ -201,6 +249,7 @@ private fun StatusRow(state: JarvisState) {
         JarvisState.Thinking -> stringResource(R.string.status_thinking)
         JarvisState.Speaking -> stringResource(R.string.status_speaking)
         JarvisState.Working -> stringResource(R.string.status_working)
+        JarvisState.Confirming -> stringResource(R.string.status_confirming)
         is JarvisState.Error -> stringResource(R.string.status_error, state.message)
     }
 
