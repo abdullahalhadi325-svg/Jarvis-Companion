@@ -34,9 +34,11 @@ gradle.buildFinished {
         while (current != null && depth < 8) {
             val msg = (current.message ?: current.javaClass.name)
                 .replace("\n", " | ").take(900)
-            println("::error::BUILDFAIL[$depth] $msg")
+            println("::error file=settings.gradle.kts,line=1::BUILDFAIL[$depth] $msg")
             current = current.cause
             depth++
         }
     }
 }
+
+println("::error file=settings.gradle.kts,line=1::SETTINGS_EVALUATED")
