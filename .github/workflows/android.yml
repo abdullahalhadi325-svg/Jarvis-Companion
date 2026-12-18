@@ -1,0 +1,58 @@
+# Jarvis Companion — GitHub Actions workflow (complete replacement file)
+# হাদির জন্য: রেপোতে .github/workflows/android.yml নামে এই পুরো ফাইলটা বসাতে হবে।
+# Secrets (P0-02-তে, হাদির হাতে): KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+name: Android CI
+
+on:
+  push:
+    branches: ["packet/**", "main"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Platform patch guard (AI Studio re-injected files must not return)
+        run: |
+          if grep -rn 'STORE_PASSWORD' app/build.gradle.kts | grep -v 'KEYSTORE_PASSWORD'; then
+            echo "Platform signing block returned; run jarvis-platform-patch.py"; exit 1
+          fi
+          if [ -f metadata.json ]; then
+            echo "metadata.json returned; run jarvis-platform-patch.py"; exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform 34
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Unit tests + debug build (no signing credentials needed)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Release build (secrets exist AND main branch or tag only — never packet branches or PRs)
+        if: ${{ secrets.KEYSTORE_BASE64 != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          export KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          ./gradlew :app:assembleRelease
+          keytool -printcert -jarfile app/build/outputs/apk/release/app-release.apk | grep -E "SHA1|SHA256" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apks
+          path: app/build/outputs/apk/**/*.apk
+          if-no-files-found: ignore
