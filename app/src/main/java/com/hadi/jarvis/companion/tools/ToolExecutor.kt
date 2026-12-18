@@ -2,12 +2,18 @@ package com.hadi.jarvis.companion.tools
 
 import com.hadi.jarvis.companion.core.ActionReceipt
 import com.hadi.jarvis.companion.core.BusEnvelope
+import com.hadi.jarvis.companion.core.ConfirmationMethod
 import com.hadi.jarvis.companion.core.DenialReason
 import com.hadi.jarvis.companion.core.EventBus
 import com.hadi.jarvis.companion.core.FenceLevel
 import com.hadi.jarvis.companion.core.JarvisEvent
 import com.hadi.jarvis.companion.core.JourneyEntry
 import com.hadi.jarvis.companion.core.JourneyLogSink
+import com.hadi.jarvis.companion.core.OnlineActionLogEntry
+import com.hadi.jarvis.companion.core.OnlineActionLogSink
+import com.hadi.jarvis.companion.core.OnlineProvider
+import com.hadi.jarvis.companion.core.OnlineToolPolicy
+import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.core.ReceiptOutcome
 import com.hadi.jarvis.companion.core.ToolProposal
 import com.hadi.jarvis.companion.phone.PhoneServiceAdapter
@@ -36,7 +42,28 @@ class ToolExecutor(
     private val toolRunner: PhoneToolRunner = PhoneToolRunner(phoneAdapter),
     private val registry: ToolRegistry = toolRunner.createFrozenRegistry(),
     private val fenceGate: ToolFenceGate = ToolFenceGate(),
+    private val onlineToolPolicy: OnlineToolPolicy = object : OnlineToolPolicy {
+        override fun isToolEnabled(provider: OnlineProvider, tool: String): Boolean = true
+    },
+    private val onlineActionLogSink: OnlineActionLogSink? = null,
 ) : AutoCloseable {
+
+    data class TurnSecurityContext(
+        val hasExternalSegments: Boolean,
+        val userDerivedIntentTool: String?,
+    )
+
+    private val turnSecurityContexts = linkedMapOf<String, TurnSecurityContext>()
+
+    fun setTurnSecurityContext(turnId: String, hasExternalSegments: Boolean, userDerivedIntentTool: String?) {
+        synchronized(stateLock) {
+            if (turnSecurityContexts.size >= MAX_TRACKED_IDS) {
+                val eldest = turnSecurityContexts.keys.firstOrNull()
+                if (eldest != null) turnSecurityContexts.remove(eldest)
+            }
+            turnSecurityContexts[turnId] = TurnSecurityContext(hasExternalSegments, userDerivedIntentTool)
+        }
+    }
 
     private enum class SessionPhase {
         AWAITING_CONFIRMATION,
@@ -172,7 +199,7 @@ class ToolExecutor(
             }
 
             is JarvisEvent.ConfirmationGranted -> {
-                handleConfirmationGranted(event.proposalId)
+                handleConfirmationGranted(event.proposalId, event.method)
             }
 
             is JarvisEvent.ConfirmationDenied -> {
@@ -202,7 +229,13 @@ class ToolExecutor(
             } else {
                 val duplicate = proposal.id.isNotBlank() &&
                     (proposal.id in processedProposalIds || sessionsByProposalId.containsKey(proposal.id))
-                val res = validator.validate(proposal, alreadyProcessed = duplicate)
+                val secContext = turnId?.let { turnSecurityContexts[it] }
+                val res = validator.validate(
+                    proposal = proposal,
+                    alreadyProcessed = duplicate,
+                    turnHasExternalSegments = secContext?.hasExternalSegments == true,
+                    userDerivedIntentTool = secContext?.userDerivedIntentTool,
+                )
                 validation = res
                 if (proposal.id.isNotBlank()) {
                     rememberProcessedProposalLocked(proposal.id)
@@ -245,6 +278,22 @@ class ToolExecutor(
         }
 
         val valid = resolvedValidation as ValidationResult.Valid
+        if (proposal.source == ProposalSource.ONLINE && proposal.onlineProvider != null) {
+            if (!onlineToolPolicy.isToolEnabled(proposal.onlineProvider, proposal.tool)) {
+                publishReceipt(
+                    proposal = proposal,
+                    redactedParams = valid.redactedParams,
+                    fence = valid.definition.fence,
+                    startedAtMonoMs = startedAt,
+                    outcome = ReceiptOutcome.REFUSED,
+                    proofBn = null,
+                    failureReasonBn = "মালিকের সেটিংসে ${proposal.onlineProvider.name}-এর জন্য '${proposal.tool}' টুলটি বন্ধ রাখা হয়েছে।",
+                    turnId = turnId,
+                    journeyKind = "TOOL_ONLINE_POLICY_REFUSED",
+                )
+                return
+            }
+        }
         val definition = valid.definition
         when (val gateDecision = fenceGate.evaluate(definition)) {
             is FenceDecision.DenyRedTool -> {
@@ -356,7 +405,7 @@ class ToolExecutor(
         }
     }
 
-    private fun handleConfirmationGranted(proposalId: String) {
+    private fun handleConfirmationGranted(proposalId: String, method: ConfirmationMethod) {
         val now = monotonicClockMs()
         val sessionToRun: ProposalSession?
         var shouldExpireNow = false
@@ -364,6 +413,10 @@ class ToolExecutor(
         synchronized(stateLock) {
             val session = sessionsByProposalId[proposalId] ?: return
             if (session.phase != SessionPhase.AWAITING_CONFIRMATION) {
+                return
+            }
+            if (session.fence == FenceLevel.RED && method != ConfirmationMethod.TAP) {
+                // RED fence strictly requires finger TAP; voice grant is rejected/ignored
                 return
             }
             if (now >= session.confirmExpiresAtMonoMs) {
@@ -767,12 +820,25 @@ class ToolExecutor(
             redactedParams = redactedParams,
             fence = fence,
             source = proposal.source,
+            onlineProvider = proposal.onlineProvider,
             startedAtMonoMs = startedAtMonoMs,
             endedAtMonoMs = endedAt,
             outcome = outcome,
             proofBn = proofBn,
             failureReasonBn = failureReasonBn,
         )
+        if (proposal.source == ProposalSource.ONLINE && proposal.onlineProvider != null) {
+            onlineActionLogSink?.record(
+                OnlineActionLogEntry(
+                    proposalId = proposal.id,
+                    provider = proposal.onlineProvider,
+                    tool = proposal.tool,
+                    fence = fence,
+                    outcome = outcome,
+                    monotonicMs = endedAt,
+                ),
+            )
+        }
         val paramsLog = ToolParamRedactor.formatSafeLogParams(proposal.tool, redactedParams)
         journeyLog.record(
             JourneyEntry(

@@ -17,6 +17,7 @@ class L0BusAdapter(
     private val engine: L0RuleEngine,
     private val eventBus: EventBus,
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val escalateNoMatch: ((turnId: String?, text: String) -> Unit)? = null,
 ) {
     private val lock = Any()
     private val cancelledTurnIds = LinkedHashSet<String>()
@@ -50,6 +51,8 @@ class L0BusAdapter(
                             params = result.params,
                             reason = result.reason,
                             source = ProposalSource.L0,
+                            onlineProvider = null,
+                            origin = com.hadi.jarvis.companion.core.ProposalOrigin.USER_INSTRUCTION,
                         )
                         eventBus.publish(
                             JarvisEvent.ToolProposed(proposal = proposal, fence = FenceLevel.SAFE),
@@ -62,13 +65,17 @@ class L0BusAdapter(
                     }
 
                     L0Result.NoMatch -> {
-                        eventBus.publish(
-                            JarvisEvent.ClarificationRequested(
-                                textBn = NO_MATCH_CAPTION_BN,
-                                kind = ClarificationKind.NO_MATCH,
-                            ),
-                            turnId = turnId,
-                        )
+                        if (escalateNoMatch != null) {
+                            escalateNoMatch.invoke(turnId, event.text)
+                        } else {
+                            eventBus.publish(
+                                JarvisEvent.ClarificationRequested(
+                                    textBn = NO_MATCH_CAPTION_BN,
+                                    kind = ClarificationKind.NO_MATCH,
+                                ),
+                                turnId = turnId,
+                            )
+                        }
                     }
 
                     is L0Result.Ambiguous -> {

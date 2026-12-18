@@ -135,6 +135,7 @@ class JarvisEventBusTest {
                     redactedParams = emptyMap(),
                     fence = FenceLevel.SAFE,
                     source = ProposalSource.L0,
+                    onlineProvider = null,
                     startedAtMonoMs = 1L,
                     endedAtMonoMs = 2L,
                     outcome = ReceiptOutcome.HELD_LOCKED,

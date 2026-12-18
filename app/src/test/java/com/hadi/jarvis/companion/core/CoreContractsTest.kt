@@ -1,6 +1,7 @@
 package com.hadi.jarvis.companion.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -16,6 +17,8 @@ class CoreContractsTest {
             params = mapOf("app" to "facebook"),
             reason = "Open facebook",
             source = ProposalSource.L0,
+            onlineProvider = null,
+            origin = ProposalOrigin.USER_INSTRUCTION,
         )
         val sameProposal = ToolProposal(
             id = "prop-1",
@@ -23,6 +26,8 @@ class CoreContractsTest {
             params = mapOf("app" to "facebook"),
             reason = "Open facebook",
             source = ProposalSource.L0,
+            onlineProvider = null,
+            origin = ProposalOrigin.USER_INSTRUCTION,
         )
 
         assertEquals(sameProposal, proposal)
@@ -31,6 +36,8 @@ class CoreContractsTest {
         assertEquals("facebook", proposal.params["app"])
         assertEquals("Open facebook", proposal.reason)
         assertEquals(ProposalSource.L0, proposal.source)
+        assertNull(proposal.onlineProvider)
+        assertEquals(ProposalOrigin.USER_INSTRUCTION, proposal.origin)
     }
 
     @Test
@@ -106,6 +113,19 @@ class CoreContractsTest {
             ),
             ReceiptOutcome.entries,
         )
+        assertEquals(
+            listOf(OnlineProvider.GEMINI, OnlineProvider.OPENROUTER, OnlineProvider.GROQ),
+            OnlineProvider.entries,
+        )
+        assertEquals(
+            listOf(
+                ProposalOrigin.USER_INSTRUCTION,
+                ProposalOrigin.EXTERNAL_CONTENT,
+                ProposalOrigin.STANDING_RULE,
+                ProposalOrigin.SYSTEM,
+            ),
+            ProposalOrigin.entries,
+        )
     }
 
     @Test
@@ -116,6 +136,7 @@ class CoreContractsTest {
             redactedParams = emptyMap(),
             fence = FenceLevel.SAFE,
             source = ProposalSource.L0,
+            onlineProvider = null,
             startedAtMonoMs = 100L,
             endedAtMonoMs = 110L,
             outcome = ReceiptOutcome.VERIFIED,
@@ -125,6 +146,7 @@ class CoreContractsTest {
         assertEquals("prop-1", receipt.proposalId)
         assertEquals(ReceiptOutcome.VERIFIED, receipt.outcome)
         assertNull(receipt.failureReasonBn)
+        assertNull(receipt.onlineProvider)
 
         val event = JarvisEvent.ToolFinished(receipt)
         val envelope = BusEnvelope(
@@ -155,6 +177,8 @@ class CoreContractsTest {
             params = emptyMap(),
             reason = "Torch on",
             source = ProposalSource.L0,
+            onlineProvider = null,
+            origin = ProposalOrigin.USER_INSTRUCTION,
         )
         val receipt = ActionReceipt(
             proposalId = "p-1",
@@ -162,6 +186,7 @@ class CoreContractsTest {
             redactedParams = emptyMap(),
             fence = FenceLevel.SAFE,
             source = ProposalSource.L0,
+            onlineProvider = null,
             startedAtMonoMs = 10L,
             endedAtMonoMs = 20L,
             outcome = ReceiptOutcome.VERIFIED,
@@ -196,5 +221,56 @@ class CoreContractsTest {
         val proposed = events[7] as JarvisEvent.ToolProposed
         assertEquals(FenceLevel.SAFE, proposed.fence)
         assertEquals(proposal, proposed.proposal)
+    }
+
+    @Test
+    fun `sentence chunker splits Bengali danda and English endings without breaking decimals or abbreviations`() {
+        val text = "আজকের তাপমাত্রা ২৫.৫ ডিগ্রি সেলসিয়াস। আপনি কেমন আছেন? Dr. Rahman is here. Please call him!"
+        val result = SentenceChunker.splitCompleteSentences(text)
+        assertEquals(
+            listOf(
+                "আজকের তাপমাত্রা ২৫.৫ ডিগ্রি সেলসিয়াস।",
+                "আপনি কেমন আছেন?",
+                "Dr. Rahman is here.",
+                "Please call him!",
+            ),
+            result.completedSentences,
+        )
+        assertEquals("", result.remainder)
+
+        // Streaming partial test: decimal should not split prematurely
+        val partial = "এখন সময় ১০."
+        val splitPartial = SentenceChunker.splitCompleteSentences(partial)
+        assertEquals(0, splitPartial.completedSentences.size)
+        assertEquals("এখন সময় ১০.", splitPartial.remainder)
+
+        val completedStream = partial + "৩০ মিনিট।"
+        val splitCompleted = SentenceChunker.splitCompleteSentences(completedStream)
+        assertEquals(listOf("এখন সময় ১০.৩০ মিনিট।"), splitCompleted.completedSentences)
+    }
+
+    @Test
+    fun `sensitivity screen redacts secret keys, OTPs, passwords, and classifies categories`() {
+        val clean = "আজকের আবহাওয়া কেমন?"
+        val cleanResult = SensitivityScreen.screen(clean)
+        assertFalse(cleanResult.isSensitive)
+        assertTrue(cleanResult.categories.isEmpty())
+        assertEquals(clean, cleanResult.redactedText)
+
+        val otpText = "Your verification OTP is 482910 for account"
+        val otpResult = SensitivityScreen.screen(otpText)
+        assertTrue(otpResult.isSensitive)
+        assertTrue(otpResult.categories.contains(SensitivityCategory.OTP_PIN_PASSWORD))
+        assertFalse(otpResult.redactedText.contains("482910"))
+
+        val bankText = "আমার বিকাশ অ্যাকাউন্ট ১২৩৪৫৬৭৮৯০১২ এ টাকা পাঠান"
+        val bankResult = SensitivityScreen.screen(bankText)
+        assertTrue(bankResult.isSensitive)
+        assertTrue(bankResult.categories.contains(SensitivityCategory.BANKING_MONEY))
+
+        val keyText = "Using sk-or-v1-abcdef1234567890abcdef1234567890 to connect"
+        val keyResult = SensitivityScreen.screen(keyText)
+        assertTrue(keyResult.isSensitive)
+        assertFalse(keyResult.redactedText.contains("sk-or-v1"))
     }
 }

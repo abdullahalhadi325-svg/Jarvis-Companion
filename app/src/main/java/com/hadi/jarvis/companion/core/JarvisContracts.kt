@@ -84,12 +84,38 @@ enum class ReceiptOutcome {
     EXPIRED,
 }
 
+enum class OnlineProvider {
+    GEMINI,
+    OPENROUTER,
+    GROQ,
+}
+
+enum class ProposalOrigin {
+    USER_INSTRUCTION,
+    EXTERNAL_CONTENT,
+    STANDING_RULE,
+    SYSTEM,
+}
+
+enum class SegmentTag {
+    USER,
+    CONTEXT,
+    EXTERNAL,
+}
+
+data class TaggedSegment(
+    val tag: SegmentTag,
+    val content: String,
+)
+
 data class ToolProposal(
     val id: String,
     val tool: String,
     val params: Map<String, String>,
     val reason: String,
     val source: ProposalSource,
+    val onlineProvider: OnlineProvider?,
+    val origin: ProposalOrigin,
 )
 
 data class ActionReceipt(
@@ -103,6 +129,7 @@ data class ActionReceipt(
     val outcome: ReceiptOutcome,
     val proofBn: String?,
     val failureReasonBn: String?,
+    val onlineProvider: OnlineProvider? = null,
 )
 
 data class BusEnvelope(
@@ -126,6 +153,87 @@ data class JourneyEntry(
 
 interface JourneyLogSink {
     fun record(entry: JourneyEntry)
+}
+
+interface OnlineToolPolicy {
+    fun isToolEnabled(provider: OnlineProvider, tool: String): Boolean
+}
+
+data class OnlineActionLogEntry(
+    val proposalId: String,
+    val provider: OnlineProvider,
+    val tool: String,
+    val fence: FenceLevel,
+    val outcome: ReceiptOutcome,
+    val monotonicMs: Long,
+)
+
+interface OnlineActionLogSink {
+    fun record(entry: OnlineActionLogEntry)
+}
+
+data class ProviderAvailabilitySnapshot(
+    val provider: OnlineProvider,
+    val hasUsableKey: Boolean,
+    val keyRejected: Boolean,
+    val cooldownRemainingMs: Long,
+)
+
+data class OnlineAvailabilitySnapshot(
+    val masterEnabled: Boolean,
+    val providers: Map<OnlineProvider, ProviderAvailabilitySnapshot>,
+    val internetKnown: Boolean? = null,
+) {
+    fun anyProviderEligible(): Boolean =
+        masterEnabled && providers.values.any { it.hasUsableKey && !it.keyRejected && it.cooldownRemainingMs <= 0L }
+}
+
+interface OnlineAvailability {
+    fun snapshot(): OnlineAvailabilitySnapshot
+}
+
+data class OnlineTurnRequest(
+    val turnId: String,
+    val userInstruction: String,
+    val taggedContextSegments: List<TaggedSegment>,
+    val isSensitive: Boolean,
+    val requiresToolSupport: Boolean = false,
+    val requiresStreaming: Boolean = true,
+    val userDerivedIntentTool: String? = null,
+)
+
+sealed class OnlineTurnResult {
+    data class Answered(
+        val provider: OnlineProvider,
+        val modelId: String,
+        val fullText: String,
+        val firstTokenLatencyMs: Long?,
+        val usedFailover: Boolean,
+        val simulatedLimitProviders: Set<OnlineProvider> = emptySet(),
+    ) : OnlineTurnResult()
+
+    data class Failed(
+        val reasonBn: String,
+        val failureCode: String,
+        val lastTriedProvider: OnlineProvider?,
+    ) : OnlineTurnResult()
+
+    data class Cancelled(
+        val reason: CancelReason,
+    ) : OnlineTurnResult()
+}
+
+interface OnlineBrainDriver {
+    suspend fun executeTurn(
+        request: OnlineTurnRequest,
+        onProviderTrying: (provider: OnlineProvider, isFailover: Boolean, previousFailureBn: String?) -> Unit,
+        onProviderChanged: (OnlineProvider) -> Unit,
+        onTextDelta: (provider: OnlineProvider, delta: String, accumulatedText: String) -> Unit,
+        onSentenceReady: (provider: OnlineProvider, sentence: String) -> Unit,
+        onFinalStatusCaption: (String) -> Unit,
+    ): OnlineTurnResult
+
+    fun cancelTurn(turnId: String, reason: CancelReason)
 }
 
 sealed class ToolResult {

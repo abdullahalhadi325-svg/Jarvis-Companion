@@ -43,5 +43,23 @@
     "sha256": null,
     "license": "GPL-3.0-or-later (espeak-ng data)",
     "source": "k2-fsa/sherpa-onnx official Piper TTS docs"
+  },
+  {
+    "id": "qwen3-0.6b-q4_0",
+    "kind": "slm-router",
+    "url": "https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF/resolve/afe8ad3/Qwen3-0.6B-Q4_0.gguf",
+    "sizeBytes": 428970080,
+    "sha256": "da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4",
+    "license": "Apache-2.0",
+    "source": "ggml-org/Qwen3-0.6B-GGUF (instruct/conversational, rev afe8ad3)"
+  },
+  {
+    "id": "qwen3-1.7b-q4_k_m",
+    "kind": "local-llm",
+    "url": "https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf",
+    "sizeBytes": 1282439264,
+    "sha256": "d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5",
+    "license": "Apache-2.0",
+    "source": "ggml-org/Qwen3-1.7B-GGUF (instruct/conversational)"
   }
 ]
