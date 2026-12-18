@@ -4,7 +4,7 @@ plugins {
 
 android {
     namespace = "com.arm.aichat"
-    compileSdk = 36
+    compileSdk = 34
 
 
     defaultConfig {
@@ -34,7 +34,7 @@ android {
             }
         }
         aarMetadata {
-            minCompileSdk = 35
+            minCompileSdk = 34
         }
     }
     externalNativeBuild {

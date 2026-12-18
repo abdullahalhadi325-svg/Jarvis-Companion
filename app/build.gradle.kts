@@ -27,7 +27,7 @@ val hasReleaseSigning = listOf(
 
 android {
   namespace = "com.hadi.jarvis.companion"
-  compileSdk = 36
+  compileSdk = 34
 
   defaultConfig {
     applicationId = "com.hadi.jarvis.companion"
