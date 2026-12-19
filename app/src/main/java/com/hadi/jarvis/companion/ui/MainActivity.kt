@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -278,6 +280,8 @@ private fun JarvisApp(
                         onDownloadModel = speechProvider.speechSpikeHost::downloadModel,
                         onImportModel = speechProvider.speechSpikeHost::importModel,
                         onActivateModel = speechProvider.speechSpikeHost::activateModel,
+                        onVerifyModel = speechProvider.speechSpikeHost::verifyModel,
+                        onCancelModelTask = speechProvider.speechSpikeHost::cancelModelTask,
                         onDeleteModel = speechProvider.speechSpikeHost::deleteModel,
                         onTestModel = speechProvider.speechSpikeHost::testModel,
                         onDownloadCustomModel = speechProvider.speechSpikeHost::downloadCustomModel,
@@ -287,7 +291,10 @@ private fun JarvisApp(
                         onDownloadBrainModel = brainModelsProvider.brainModelsHost::downloadBrainModel,
                         onImportBrainModel = brainModelsProvider.brainModelsHost::importBrainModel,
                         onDeleteBrainModel = brainModelsProvider.brainModelsHost::deleteBrainModel,
-                        onLoadBrainModel = brainModelsProvider.brainModelsHost::loadBrainModel,
+                        onLoadBrainModel = brainModelsProvider.brainModelsHost::activateBrainModel,
+                        onVerifyBrainModel = brainModelsProvider.brainModelsHost::verifyBrainModel,
+                        onTestBrainModel = brainModelsProvider.brainModelsHost::testBrainModel,
+                        onCancelBrainModelTask = brainModelsProvider.brainModelsHost::cancelBrainModelTask,
                         onUnloadBrainModels = brainModelsProvider.brainModelsHost::unloadBrainModels,
                         onOpenOnlineBrain = { openRoute(ROUTE_ONLINE_BRAIN) },
                         onOpenPaperReader = { openFeature(FeatureId.PAPER) },
@@ -550,9 +557,10 @@ private fun JarvisApp(
                 }
             }
 
-            // Floating Liquid-Glass 5-Tab Bottom Navigation Bar
+            // Floating Liquid-Glass Bottom Navigation Bar (hidden while IME is open)
+            val imeVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
             AnimatedVisibility(
-                visible = showBottomBar,
+                visible = showBottomBar && !imeVisible,
                 enter = fadeIn(tween(180)) + slideInVertically { it },
                 exit = fadeOut(tween(150)) + slideOutVertically { it },
                 modifier = Modifier

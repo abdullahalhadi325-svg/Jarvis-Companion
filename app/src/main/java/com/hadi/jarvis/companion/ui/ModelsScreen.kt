@@ -9,10 +9,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
@@ -62,6 +64,8 @@ fun ModelsScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
     onActivateModel: (String) -> Unit = {},
+    onVerifyModel: (String) -> Unit = {},
+    onCancelModelTask: (String) -> Unit = {},
     onDeleteModel: (String) -> Unit = {},
     onTestModel: (String) -> Unit = {},
     onDownloadCustomModel: (String, String, String?) -> Unit = { _, _, _ -> },
@@ -71,6 +75,9 @@ fun ModelsScreen(
     onImportBrainModel: (String, Uri) -> Unit = { _, _ -> },
     onDeleteBrainModel: (String) -> Unit = {},
     onLoadBrainModel: (String) -> Unit = {},
+    onVerifyBrainModel: (String) -> Unit = {},
+    onTestBrainModel: (String) -> Unit = {},
+    onCancelBrainModelTask: (String) -> Unit = {},
     onUnloadBrainModels: () -> Unit = {},
     onOpenOnlineBrain: (() -> Unit)? = null,
     onOpenPaperReader: (() -> Unit)? = null,
@@ -104,7 +111,7 @@ fun ModelsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.ime))
             .padding(horizontal = JarvisSpacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -151,7 +158,7 @@ fun ModelsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .navigationBarsPadding(),
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
                 contentPadding = PaddingValues(bottom = if (showBackButton) 32.dp else 110.dp),
             ) {
@@ -247,7 +254,10 @@ fun ModelsScreen(
                                 pendingImportIsBrain = true
                                 importLauncher.launch(arrayOf("*/*"))
                             },
-                            onLoad = { onLoadBrainModel(bm.id) },
+                            onUse = { onLoadBrainModel(bm.id) },
+                            onVerify = { onVerifyBrainModel(bm.id) },
+                            onTest = { onTestBrainModel(bm.id) },
+                            onCancel = { onCancelBrainModelTask(bm.id) },
                             onUnload = onUnloadBrainModels,
                             onDeleteRequest = { deleteConfirmModel = bm },
                         )
@@ -323,6 +333,8 @@ fun ModelsScreen(
                                 importLauncher.launch(arrayOf("*/*"))
                             },
                             onActivate = { onActivateModel(row.id) },
+                            onVerify = { onVerifyModel(row.id) },
+                            onCancel = { onCancelModelTask(row.id) },
                             onTest = { onTestModel(row.id) },
                             onDeleteRequest = { deleteConfirmSpeechRow = row },
                         )
@@ -491,13 +503,16 @@ private fun BrainModelGlassCard(
     model: BrainModelEntryUi,
     onDownload: () -> Unit,
     onImport: () -> Unit,
-    onLoad: () -> Unit,
+    onUse: () -> Unit,
+    onVerify: () -> Unit,
+    onTest: () -> Unit,
+    onCancel: () -> Unit,
     onUnload: () -> Unit,
     onDeleteRequest: () -> Unit,
 ) {
     GlassCard(
-        accentBorder = model.isResident,
-        errorBorder = model.failureReason != null,
+        accentBorder = model.isResident || model.isActive,
+        errorBorder = model.failureReason != null || model.testFailed,
         modifier = Modifier.testTag("brain_model_row_${model.id}"),
     ) {
         Row(
@@ -505,14 +520,14 @@ private fun BrainModelGlassCard(
             horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (model.isBusy) {
+            if (model.isBusy || model.isActivating || model.isTesting) {
                 AnimatedProgressRing(progress = model.progress, size = 44.dp, strokeWidth = 4.dp)
             } else {
                 GlassIconBadge(
                     icon = JarvisIcons.Brain,
                     tint = when {
                         model.isResident -> JarvisColors.StatusActive
-                        model.isReady -> JarvisColors.AccentGold
+                        model.isActive || model.isReady -> JarvisColors.AccentGold
                         else -> JarvisColors.TextSecondary
                     },
                 )
@@ -535,11 +550,17 @@ private fun BrainModelGlassCard(
                 )
             }
             GlassBadge(
-                text = if (model.isResident) "Loaded" else model.phaseLabel,
+                text = when {
+                    model.isActivating -> "Activating…"
+                    model.isTesting -> "Testing…"
+                    model.isResident -> "Loaded"
+                    model.isActive && model.isReady -> "Active"
+                    else -> model.phaseLabel
+                },
                 color = when {
                     model.isResident -> JarvisColors.StatusActive
-                    model.failureReason != null -> JarvisColors.Error
-                    model.isReady -> JarvisColors.AccentGold
+                    model.failureReason != null || model.testFailed -> JarvisColors.Error
+                    model.isActive || model.isReady -> JarvisColors.AccentGold
                     else -> JarvisColors.TextMuted
                 },
             )
@@ -549,47 +570,79 @@ private fun BrainModelGlassCard(
                 text = model.failureReason,
                 style = MaterialTheme.typography.labelSmall,
                 color = JarvisColors.Error,
+                modifier = Modifier.testTag("brain_model_error_${model.id}"),
+            )
+        }
+        if (model.testNote != null) {
+            Text(
+                text = model.testNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (model.testFailed) JarvisColors.Error else JarvisColors.StatusSafe,
+                modifier = Modifier.testTag("brain_model_test_note_${model.id}"),
             )
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
         ) {
-            if (!model.isReady && !model.isBusy) {
-                GlassPillButton(
-                    label = stringResource(R.string.action_download),
-                    icon = JarvisIcons.Download,
-                    accent = true,
-                    onClick = onDownload,
-                    modifier = Modifier.weight(1f).testTag("brain_model_download_${model.id}"),
-                )
-                GlassPillButton(
-                    label = stringResource(R.string.action_import),
-                    onClick = onImport,
-                    modifier = Modifier.testTag("brain_model_import_${model.id}"),
-                )
-            }
-            if (model.isReady) {
-                if (model.isResident) {
+            when {
+                model.isBusy -> {
                     GlassPillButton(
-                        label = "Unload",
-                        onClick = onUnload,
-                        modifier = Modifier.weight(1f).testTag("brain_model_unload_${model.id}"),
-                    )
-                } else {
-                    GlassPillButton(
-                        label = "Load",
-                        accent = true,
-                        onClick = onLoad,
-                        modifier = Modifier.weight(1f).testTag("brain_model_load_${model.id}"),
+                        label = "Cancel",
+                        onClick = onCancel,
+                        modifier = Modifier.weight(1f).testTag("brain_model_cancel_${model.id}"),
                     )
                 }
-                GlassPillButton(
-                    label = stringResource(R.string.action_delete),
-                    danger = true,
-                    onClick = onDeleteRequest,
-                    modifier = Modifier.testTag("brain_model_delete_${model.id}"),
-                )
+                !model.isReady -> {
+                    GlassPillButton(
+                        label = if (model.failureReason != null) "Retry" else stringResource(R.string.action_download),
+                        icon = JarvisIcons.Download,
+                        accent = true,
+                        onClick = onDownload,
+                        modifier = Modifier.weight(1f).testTag("brain_model_download_${model.id}"),
+                    )
+                    GlassPillButton(
+                        label = stringResource(R.string.action_import),
+                        onClick = onImport,
+                        modifier = Modifier.testTag("brain_model_import_${model.id}"),
+                    )
+                }
+                else -> {
+                    if (model.isResident) {
+                        GlassPillButton(
+                            label = "Unload",
+                            onClick = onUnload,
+                            modifier = Modifier.weight(1f).testTag("brain_model_unload_${model.id}"),
+                        )
+                    } else {
+                        GlassPillButton(
+                            label = "Use",
+                            accent = !model.isActive,
+                            selected = model.isActive,
+                            onClick = onUse,
+                            modifier = Modifier.weight(1f).testTag("brain_model_load_${model.id}"),
+                        )
+                    }
+                    if (!model.isVerified) {
+                        GlassPillButton(
+                            label = "Verify",
+                            onClick = onVerify,
+                            modifier = Modifier.testTag("brain_model_verify_${model.id}"),
+                        )
+                    }
+                    GlassPillButton(
+                        label = "Test",
+                        selected = model.isActive,
+                        onClick = onTest,
+                        modifier = Modifier.testTag("brain_model_test_${model.id}"),
+                    )
+                    GlassPillButton(
+                        label = stringResource(R.string.action_delete),
+                        danger = true,
+                        onClick = onDeleteRequest,
+                        modifier = Modifier.testTag("brain_model_delete_${model.id}"),
+                    )
+                }
             }
         }
     }
@@ -601,12 +654,14 @@ private fun SpeechModelGlassCard(
     onDownload: () -> Unit,
     onImport: () -> Unit,
     onActivate: () -> Unit,
+    onVerify: () -> Unit,
+    onCancel: () -> Unit,
     onTest: () -> Unit,
     onDeleteRequest: () -> Unit,
 ) {
     GlassCard(
         accentBorder = row.isActive || row.tone == ModelRowTone.VERIFIED,
-        errorBorder = row.tone == ModelRowTone.ERROR,
+        errorBorder = row.tone == ModelRowTone.ERROR || row.testFailed,
         modifier = Modifier.testTag("model_row_${row.id}"),
     ) {
         Row(
@@ -627,7 +682,7 @@ private fun SpeechModelGlassCard(
                     tint = when {
                         row.isActive -> JarvisColors.AccentGold
                         row.tone == ModelRowTone.VERIFIED -> JarvisColors.StatusSafe
-                        row.tone == ModelRowTone.ERROR -> JarvisColors.Error
+                        row.tone == ModelRowTone.ERROR || row.testFailed -> JarvisColors.Error
                         row.tone == ModelRowTone.ACTIVE -> JarvisColors.AccentGold
                         else -> JarvisColors.TextSecondary
                     },
@@ -661,7 +716,26 @@ private fun SpeechModelGlassCard(
                 GlassBadge(text = "Active", color = JarvisColors.AccentGold)
             }
         }
-        if (row.isReady) {
+        if (row.testNote != null) {
+            Text(
+                text = row.testNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (row.testFailed) JarvisColors.Error else JarvisColors.StatusSafe,
+                modifier = Modifier.testTag("model_test_note_${row.id}"),
+            )
+        }
+        if (row.isBusy) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+            ) {
+                GlassPillButton(
+                    label = "Cancel",
+                    onClick = onCancel,
+                    modifier = Modifier.weight(1f).testTag("model_cancel_${row.id}"),
+                )
+            }
+        } else if (row.isReady) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
@@ -681,7 +755,14 @@ private fun SpeechModelGlassCard(
                         modifier = Modifier.weight(1f).testTag("model_test_${row.id}"),
                     )
                 }
-                if (row.showImportAction) {
+                if (row.showVerifyAction) {
+                    GlassPillButton(
+                        label = "Verify",
+                        onClick = onVerify,
+                        modifier = Modifier.testTag("model_verify_${row.id}"),
+                    )
+                }
+                if (row.isActive) {
                     GlassPillButton(
                         label = "Replace",
                         onClick = onImport,
@@ -704,7 +785,7 @@ private fun SpeechModelGlassCard(
                     GlassPillButton(
                         label = row.actionLabel,
                         icon = JarvisIcons.Download,
-                        accent = row.actionKind == ModelActionKind.DOWNLOAD,
+                        accent = row.actionKind == ModelActionKind.DOWNLOAD || row.actionKind == ModelActionKind.RETRY,
                         onClick = onDownload,
                         modifier = Modifier.weight(1f).testTag("model_action_${row.id}"),
                     )

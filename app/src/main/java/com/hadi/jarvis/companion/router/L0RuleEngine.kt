@@ -16,6 +16,8 @@ sealed class L0Result {
     data object NoMatch : L0Result()
 
     data class Ambiguous(val hintBn: String) : L0Result()
+
+    data class DirectReply(val textBn: String, val reason: String) : L0Result()
 }
 
 /**
@@ -60,6 +62,20 @@ class L0RuleEngine(
         val hasQuestionMark = '?' in rawLower || '؟' in rawLower
         val tokens = normalizeToTokens(rawLower)
         if (tokens.isEmpty()) {
+            // Bare wake-word greetings like "hi jarvis" or "hey jarvis" strip down to empty
+            val bareWakeGreeting = rawLower
+                .replace(Regex("[^a-zA-Z0-9\\u0980-\\u09FF\\s]"), " ")
+                .trim()
+                .split(Regex("\\s+"))
+            if (bareWakeGreeting.any { it in WAKE_WORDS } &&
+                bareWakeGreeting.all { it in WAKE_WORDS || it in WAKE_PREFIX_GREETINGS || it.isEmpty() }
+            ) {
+                return MatchOutcome(
+                    L0Result.DirectReply(REPLY_GREETING_BN, "L0 greeting (wake)"),
+                    "greeting_wake",
+                    "L0_DIRECT_REPLY",
+                )
+            }
             return MatchOutcome(L0Result.NoMatch, "empty_after_norm", "L0_NO_MATCH")
         }
         val phrase = tokens.joinToString(" ")
@@ -116,6 +132,15 @@ class L0RuleEngine(
                     "L0_MATCH",
                 )
             }
+        }
+
+        // Offline greetings and small talk (instant Bangla replies, no LLM required)
+        DIRECT_REPLY_MAP[phrase]?.let { reply ->
+            return MatchOutcome(
+                L0Result.DirectReply(textBn = reply.textBn, reason = reply.reason),
+                reply.patternId,
+                "L0_DIRECT_REPLY",
+            )
         }
 
         // Open app matching + ambiguity + unknown app handling
@@ -902,8 +927,100 @@ class L0RuleEngine(
             )
         }
 
+        private data class DirectReplyRule(
+            val patternId: String,
+            val textBn: String,
+            val reason: String,
+        )
+
+        const val REPLY_GREETING_BN = "হ্যালো! আমি জার্ভিস। বলুন, আজ কীভাবে সাহায্য করতে পারি?"
+        const val REPLY_SALAM_BN = "ওয়ালাইকুমুস সালাম! আমি জার্ভিস। কীভাবে সাহায্য করতে পারি?"
+        const val REPLY_HOW_ARE_YOU_BN = "আলহামদুলিল্লাহ, আমি ভালো আছি এবং সাহায্যের জন্য প্রস্তুত! আপনি কেমন আছেন?"
+        const val REPLY_THANKS_BN = "আপনাকেও ধন্যবাদ! আর কিছু লাগলে বলুন।"
+        const val REPLY_BYE_BN = "আল্লাহ হাফেজ! প্রয়োজন হলে আবার ডাকবেন।"
+        const val REPLY_IDENTITY_BN = "আমি জার্ভিস কম্প্যানিয়ন — আপনার ব্যক্তিগত বাংলা সহায়ক।"
+        const val REPLY_GOOD_MORNING_BN = "শুভ সকাল! আজকের দিনটি আপনার ভালো কাটুক। কীভাবে সাহায্য করতে পারি?"
+        const val REPLY_GOOD_AFTERNOON_BN = "শুভ বিকাল! বলুন, কীভাবে সাহায্য করতে পারি?"
+        const val REPLY_GOOD_EVENING_BN = "শুভ সন্ধ্যা! বলুন, কীভাবে সাহায্য করতে পারি?"
+        const val REPLY_GOOD_NIGHT_BN = "শুভ রাত্রি! ভালো থাকবেন, আরামের ঘুম হোক।"
+
+        private val DIRECT_REPLY_MAP: Map<String, DirectReplyRule> = buildMap {
+            fun addReplies(patternId: String, textBn: String, reason: String, vararg phrases: String) {
+                val rule = DirectReplyRule(patternId, textBn, reason)
+                for (p in phrases) put(p, rule)
+            }
+            addReplies(
+                "greet_hi",
+                REPLY_GREETING_BN,
+                "L0 greeting",
+                "hi", "hii", "hiii", "hello", "helo", "hey", "hy",
+                "হাই", "হ্যালো", "হেলো", "হেই", "ওহে",
+            )
+            addReplies(
+                "greet_salam",
+                REPLY_SALAM_BN,
+                "L0 salam greeting",
+                "salam", "assalamu alaikum", "assalamualaikum", "as salamu alaikum", "salaam", "slam",
+                "সালাম", "আসসালামু আলাইকুম", "সালামু আলাইকুম", "আস সালামু আলাইকুম",
+            )
+            addReplies(
+                "greet_how_are_you",
+                REPLY_HOW_ARE_YOU_BN,
+                "L0 small talk (how are you)",
+                "how are you", "how r u", "how are u", "whats up", "what's up",
+                "kemon acho", "kemon achen", "kemon aso", "ki khobor", "khobor ki",
+                "কেমন আছো", "কেমন আছেন", "কেমন আছ", "কী খবর", "কি খবর", "খবর কী", "খবর কি",
+            )
+            addReplies(
+                "greet_thanks",
+                REPLY_THANKS_BN,
+                "L0 small talk (thanks)",
+                "thanks", "thank you", "thnx", "tysm", "dhonnobad", "shukriya", "jazakallah",
+                "ধন্যবাদ", "থ্যাংকস", "থ্যাংক ইউ", "শুকরিয়া", "জাযাকাল্লাহ",
+            )
+            addReplies(
+                "greet_bye",
+                REPLY_BYE_BN,
+                "L0 small talk (bye)",
+                "bye", "goodbye", "good bye", "biday", "allah hafez", "alla hafez", "see you",
+                "বিদায়", "বাই", "আল্লাহ হাফেজ", "আসি",
+            )
+            addReplies(
+                "greet_identity",
+                REPLY_IDENTITY_BN,
+                "L0 identity",
+                "who are you", "what is your name", "whats your name", "tumi ke", "tomar nam ki",
+                "তুমি কে", "আপনি কে", "তোমার নাম কি", "তোমার নাম কী", "আপনার নাম কি",
+            )
+            addReplies(
+                "greet_morning",
+                REPLY_GOOD_MORNING_BN,
+                "L0 greeting (morning)",
+                "good morning", "gm", "shuvo shokal", "subho shokal", "শুভ সকাল",
+            )
+            addReplies(
+                "greet_afternoon",
+                REPLY_GOOD_AFTERNOON_BN,
+                "L0 greeting (afternoon)",
+                "good afternoon", "শুভ বিকাল", "শুভ দুপুর",
+            )
+            addReplies(
+                "greet_evening",
+                REPLY_GOOD_EVENING_BN,
+                "L0 greeting (evening)",
+                "good evening", "shuvo shondha", "শুভ সন্ধ্যা",
+            )
+            addReplies(
+                "greet_night",
+                REPLY_GOOD_NIGHT_BN,
+                "L0 greeting (night)",
+                "good night", "gn", "shuvo ratri", "শুভ রাত্রি", "শুভ রাত",
+            )
+        }
+
         internal fun allPatternEntriesForTest(): List<String> = buildList {
             addAll(EXACT_PHRASE_MAP.keys)
+            addAll(DIRECT_REPLY_MAP.keys)
             val allOpenVerbs = OPEN_VERB_TOKENS + OPEN_MULTI_WORD_VERBS.map { it.joinToString(" ") }
             for (alias in APP_ALIAS_TO_KEY.keys) {
                 for (verb in allOpenVerbs) {

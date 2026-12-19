@@ -118,7 +118,11 @@ import com.hadi.jarvis.companion.ui.WakeMeasureUiState
 import com.hadi.jarvis.companion.ui.WakeModeUi
 import com.hadi.jarvis.companion.ui.WakeReadinessUi
 import com.hadi.jarvis.companion.core.FenceLevel
+import com.hadi.jarvis.companion.core.ClarificationKind
 import com.hadi.jarvis.companion.core.OnlineProvider
+import com.hadi.jarvis.companion.core.OnlineTurnRequest
+import com.hadi.jarvis.companion.core.OnlineTurnResult
+import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.core.SegmentTag
 import com.hadi.jarvis.companion.core.TaggedSegment
 import com.hadi.jarvis.companion.models.BrainModelManager
@@ -407,13 +411,6 @@ class JarvisApplication :
             consumerDispatcher = Dispatchers.Default,
             monotonicClockMs = SystemClock::elapsedRealtime,
         )
-        val phase1L0Adapter = L0BusAdapter(
-            engine = L0RuleEngine(
-                journeyLog = phase1JourneyLog,
-                monotonicClockMs = SystemClock::elapsedRealtime,
-            ),
-            eventBus = phase1Bus,
-        )
         val phoneAdapter = AndroidPhoneServiceAdapter(this)
         val onlineKeyVault = OnlineKeyVault(this)
         val onlinePrefsStore = OnlinePreferencesStore(this)
@@ -468,6 +465,86 @@ class JarvisApplication :
             preferencesStore = onlinePrefsStore,
             circuitBreaker = onlineCircuitBreaker,
             clock = SystemClock::elapsedRealtime,
+        )
+
+        // Final3: L0 no-match escalation is really wired (was null -> dead-end
+        // "বুঝতে পারিনি" for every unknown message). Path: local LLM
+        // (auto-load a downloaded brain model) -> online failover -> honest
+        // Bangla explanation bubble. Every message gets a visible reply.
+        val phase1L0Adapter = L0BusAdapter(
+            engine = L0RuleEngine(
+                journeyLog = phase1JourneyLog,
+                monotonicClockMs = SystemClock::elapsedRealtime,
+            ),
+            eventBus = phase1Bus,
+            escalateNoMatch = { turnId, text ->
+                phase1Scope.launch(Dispatchers.Default) {
+                    val tid = turnId ?: "turn-${SystemClock.elapsedRealtime()}"
+                    fun replyBn(msg: String) {
+                        phase1Bus.publish(
+                            JarvisEvent.DirectReplyReady(textBn = msg, source = ProposalSource.LOCAL_LLM),
+                            turnId = turnId,
+                        )
+                    }
+                    try {
+                        // 1) Local LLM, auto-loading a downloaded model if needed.
+                        if (!llamaBridge.isLoaded()) {
+                            brainModelManager.refreshStates()
+                            val readyId = brainEntries.firstOrNull { entry ->
+                                brainModelManager.modelStates.value[entry.id] is BrainModelState.Ready
+                            }?.id
+                            if (readyId != null) {
+                                brainModelManager.swapToModel(readyId)
+                            }
+                        }
+                        if (llamaBridge.isLoaded()) {
+                            val tierLabel = runCatching { deviceProfiler.profile().tier.displayName }
+                                .getOrDefault("8GB")
+                            val result = localLlmEngine.generate(
+                                turnId = tid,
+                                segments = listOf(TaggedSegment(SegmentTag.USER, text)),
+                                budget = LocalLlmBudgetPolicy.forTier(tierLabel),
+                            )
+                            if (result is LocalLlmResult.Answered && result.fullText.isNotBlank()) {
+                                replyBn(result.fullText.trim())
+                                return@launch
+                            }
+                        }
+                        // 2) Online failover (Gemini -> OpenRouter -> Groq inside driver).
+                        val online = onlineDriver.executeTurn(
+                            request = OnlineTurnRequest(
+                                turnId = tid,
+                                userInstruction = text,
+                                taggedContextSegments = listOf(TaggedSegment(SegmentTag.USER, text)),
+                                isSensitive = false,
+                            ),
+                            onProviderTrying = { _, _, _ -> },
+                            onProviderChanged = { },
+                            onTextDelta = { _, _, _ -> },
+                            onSentenceReady = { _, _ -> },
+                            onFinalStatusCaption = { },
+                        )
+                        if (online is OnlineTurnResult.Answered && online.fullText.isNotBlank()) {
+                            phase1Bus.publish(
+                                JarvisEvent.DirectReplyReady(textBn = online.fullText.trim(), source = ProposalSource.ONLINE),
+                                turnId = turnId,
+                            )
+                            return@launch
+                        }
+                        // 3) Honest explanation + one clear next action.
+                        val reason = (online as? OnlineTurnResult.Failed)?.reasonBn
+                        replyBn(
+                            "দুঃখিত, এখন উত্তর দিতে পারছি না। " +
+                                (reason?.let { "$it " } ?: "") +
+                                "Models পাতা থেকে অফলাইন মডেল ডাউনলোড করে Use চাপুন, অথবা অনলাইন চাবি যোগ করুন — তারপর আবার জিজ্ঞেস করুন।",
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        replyBn("দুঃখিত, উত্তর তৈরি করতে গিয়ে সমস্যা হয়েছে: ${t.message ?: t::class.java.simpleName}। আবার চেষ্টা করুন।")
+                    }
+                }
+            },
         )
 
         brainModelsHost = AppBrainModelsHost(
@@ -947,18 +1024,39 @@ private class AppSpeechSpikeCoordinator(
         refreshActiveFlags()
     }
 
+    // Final3: Verify really hashes the payload and updates the row state.
+    override fun verifyModel(id: String) {
+        val entry = manifestEntries.firstOrNull { it.id == id } ?: return
+        if (transferJobs[id]?.isActive == true) return
+        transferJobs[id] = scope.launch {
+            updateModelStatus(id, SpikeModelStatus.Verifying)
+            val result = storageManager.verifyModel(
+                id = entry.id,
+                expectedSha256 = entry.sha256,
+                onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
+            )
+            handleAcquisitionResult(entry, "verify", result)
+        }
+    }
+
+    // Final3: Test = real verify (hash) + state update; TTS also speaks.
     override fun testModel(id: String) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
-        val dir = storageManager.entryDir(id)
-        val files = dir.listFiles()?.filter { !it.name.startsWith(".") } ?: emptyList()
-        if (files.isEmpty()) {
-            measurementLog.log("MODEL_TEST", "${entry.id}: no model files found on disk")
-            return
-        }
-        val totalMb = files.sumOf { it.length() } / (1024L * 1024L)
-        measurementLog.log("MODEL_TEST", "${entry.id}: ${files.size} file(s), ${totalMb} MB present")
-        if (entry.id == "tts-bn-piper") {
-            speakTts()
+        if (transferJobs[id]?.isActive == true) return
+        transferJobs[id] = scope.launch {
+            updateModelStatus(id, SpikeModelStatus.Verifying)
+            val result = storageManager.verifyModel(
+                id = entry.id,
+                expectedSha256 = entry.sha256,
+                onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
+            )
+            handleAcquisitionResult(entry, "test", result)
+            val ok = result is ModelAcquisitionResult.ReadyVerified ||
+                result is ModelAcquisitionResult.ReadyUnverified
+            measurementLog.log("MODEL_TEST", "${entry.id}: test ${if (ok) "passed (verified on disk)" else "failed"}")
+            if (ok && entry.id == "tts-bn-piper") {
+                speakTts()
+            }
         }
     }
 
@@ -1337,6 +1435,8 @@ private class AppSpeechSpikeCoordinator(
             SpikeModelStatus.Downloading(bytesRead, totalBytes)
         ModelStoragePhase.Verifying ->
             SpikeModelStatus.Verifying
+        is ModelStoragePhase.VerifyingProgress ->
+            SpikeModelStatus.VerifyingProgress(progress)
         ModelStoragePhase.Extracting ->
             SpikeModelStatus.Extracting
     }
@@ -3144,6 +3244,21 @@ private fun mapBrainModelEntries(
                 progress = state.progress,
                 failureReason = null,
             )
+            is BrainModelState.VerifyingProgress -> BrainModelEntryUi(
+                id = entry.id,
+                displayName = displayName,
+                roleLabel = role,
+                sizeBytes = entry.sizeBytes ?: 0L,
+                license = entry.license,
+                source = entry.source,
+                phaseLabel = "Verifying SHA-256... ${(state.progress * 100).toInt()}%",
+                isReady = false,
+                isVerified = false,
+                isResident = false,
+                isBusy = true,
+                progress = state.progress,
+                failureReason = null,
+            )
             BrainModelState.Verifying -> BrainModelEntryUi(
                 id = entry.id,
                 displayName = displayName,
@@ -3174,6 +3289,7 @@ private fun mapBrainModelEntries(
                 isReady = true,
                 isVerified = state.verified,
                 isResident = state.isResident,
+                isActive = state.isResident,
                 isBusy = false,
                 progress = 1f,
                 failureReason = null,
@@ -3205,6 +3321,11 @@ private class AppBrainModelsHost(
     private val deviceProfiler: DeviceProfiler,
 ) : BrainModelsHost {
 
+    private val testNotes = MutableStateFlow<Map<String, Pair<Boolean, String>>>(emptyMap())
+    private val testingIds = MutableStateFlow<Set<String>>(emptySet())
+    private val activatingIds = MutableStateFlow<Set<String>>(emptySet())
+    private val taskJobs = mutableMapOf<String, Job>()
+
     private val _brainModels = MutableStateFlow(mapBrainModelEntries(entries, manager.modelStates.value))
     override val brainModels: StateFlow<List<BrainModelEntryUi>> = _brainModels.asStateFlow()
 
@@ -3222,9 +3343,7 @@ private class AppBrainModelsHost(
             )
         }
         scope.launch {
-            manager.modelStates.collect { states ->
-                _brainModels.value = mapBrainModelEntries(entries, states)
-            }
+            manager.modelStates.collect { refreshUi() }
         }
     }
 
@@ -3253,6 +3372,82 @@ private class AppBrainModelsHost(
         scope.launch(Dispatchers.IO) {
             manager.swapToModel(id)
         }
+    }
+
+    // Final3: Verify/Test/Use are real, never silent no-ops.
+    private fun refreshUi() {
+        val states = manager.modelStates.value
+        _brainModels.value = mapBrainModelEntries(entries, states).map { ui ->
+            val note = testNotes.value[ui.id]
+            ui.copy(
+                isTesting = ui.id in testingIds.value,
+                isActivating = ui.id in activatingIds.value,
+                testNote = note?.second,
+                testFailed = note?.first == false,
+            )
+        }
+    }
+
+    override fun verifyBrainModel(id: String) {
+        if (taskJobs[id]?.isActive == true) return
+        taskJobs[id] = scope.launch(Dispatchers.IO) {
+            val ok = manager.verifyModel(id) is BrainModelState.Ready
+            testNotes.value = testNotes.value + (id to (ok to
+                if (ok) "Verified: SHA-256 matches catalog." else "Verify failed — see reason above."))
+            refreshUi()
+        }
+    }
+
+    override fun testBrainModel(id: String) {
+        if (taskJobs[id]?.isActive == true) return
+        testingIds.value = testingIds.value + id
+        refreshUi()
+        taskJobs[id] = scope.launch(Dispatchers.IO) {
+            try {
+                val verified = manager.verifyModel(id) is BrainModelState.Ready
+                if (!verified) {
+                    testNotes.value = testNotes.value + (id to (false to "Test failed at verify step — see reason above."))
+                    return@launch
+                }
+                val loaded = manager.swapToModel(id)
+                testNotes.value = testNotes.value + (id to (loaded to
+                    if (loaded) "Test passed: verified and loaded in RAM, ready to answer."
+                    else "Test failed: verified but native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
+            } finally {
+                testingIds.value = testingIds.value - id
+                refreshUi()
+            }
+        }
+    }
+
+    override fun activateBrainModel(id: String) {
+        if (taskJobs[id]?.isActive == true) return
+        activatingIds.value = activatingIds.value + id
+        refreshUi()
+        taskJobs[id] = scope.launch(Dispatchers.IO) {
+            try {
+                val state = manager.modelStates.value[id]
+                val needsVerify = state is BrainModelState.Ready && !state.verified
+                if (needsVerify && manager.verifyModel(id) !is BrainModelState.Ready) {
+                    testNotes.value = testNotes.value + (id to (false to "Use failed at verify step — see reason above."))
+                    return@launch
+                }
+                val loaded = manager.swapToModel(id)
+                testNotes.value = testNotes.value + (id to (loaded to
+                    if (loaded) "Active: loaded in RAM, ready to answer."
+                    else "Use failed: native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
+            } finally {
+                activatingIds.value = activatingIds.value - id
+                refreshUi()
+            }
+        }
+    }
+
+    override fun cancelBrainModelTask(id: String) {
+        taskJobs[id]?.cancel()
+        testingIds.value = testingIds.value - id
+        activatingIds.value = activatingIds.value - id
+        refreshUi()
     }
 
     override fun unloadBrainModels() {

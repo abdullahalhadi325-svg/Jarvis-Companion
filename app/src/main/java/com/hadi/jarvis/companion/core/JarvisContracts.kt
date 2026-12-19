@@ -17,6 +17,10 @@ sealed class JarvisEvent {
         val textBn: String,
         val kind: ClarificationKind,
     ) : JarvisEvent()
+    data class DirectReplyReady(
+        val textBn: String,
+        val source: ProposalSource = ProposalSource.L0,
+    ) : JarvisEvent()
     data class ConfirmationRequested(
         val proposalId: String,
         val fence: FenceLevel,

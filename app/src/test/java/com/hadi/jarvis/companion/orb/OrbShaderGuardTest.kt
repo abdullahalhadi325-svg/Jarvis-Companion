@@ -33,5 +33,14 @@ class OrbShaderGuardTest {
         val light = OrbShader.fragmentShaderFor(OrbTier.LIGHT)
         assertTrue(light.contains("#define ORB_OCTAVES 3"))
         assertTrue(light.contains("#define ORB_GRAIN2 0"))
+
+        // Warm gold family matching #F2B544 — no fire-red/pink literals
+        assertTrue(frag.contains("vec3(0.95, 0.71, 0.27)"))
+        assertTrue(frag.contains("vec3(1.00, 0.85, 0.63)"))
+        assertTrue(frag.contains("vec3(1.00, 0.95, 0.84)"))
+        assertFalse(frag.contains("outPink"))
+        assertFalse(frag.contains("outRed"))
+        assertFalse(frag.contains("vec3(0.95, 0.20, 0.14)"))
+        assertFalse(frag.contains("vec3(1.00, 0.52, 0.46)"))
     }
 }

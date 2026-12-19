@@ -173,4 +173,188 @@ object PermissionWizardCatalog {
             WizardStepSnapshot(definition = def, status = status, actionLabel = action)
         }
     }
+
+    fun summarizeProgress(snapshots: List<WizardStepSnapshot>): WizardProgressSummary {
+        var granted = 0
+        var denied = 0
+        var manual = 0
+        var notNeeded = 0
+        var restricted = 0
+        val pendingTitles = mutableListOf<String>()
+        for (snap in snapshots) {
+            when (snap.status) {
+                WizardStepStatus.GRANTED -> granted++
+                WizardStepStatus.NOT_NEEDED -> notNeeded++
+                WizardStepStatus.MANUAL_CHECK -> {
+                    manual++
+                    pendingTitles += "${snap.definition.title} (manual check)"
+                }
+                WizardStepStatus.NEEDS_RESTRICTED_SETTINGS -> {
+                    restricted++
+                    pendingTitles += "${snap.definition.title} (restricted)"
+                }
+                WizardStepStatus.DENIED -> {
+                    denied++
+                    pendingTitles += snap.definition.title
+                }
+            }
+        }
+        val applicable = granted + denied + manual + restricted
+        return WizardProgressSummary(
+            grantedCount = granted,
+            deniedCount = denied,
+            manualCheckCount = manual,
+            restrictedCount = restricted,
+            notNeededCount = notNeeded,
+            applicableTotal = applicable,
+            pendingSummary = pendingTitles,
+        )
+    }
 }
+
+data class WizardProgressSummary(
+    val grantedCount: Int,
+    val deniedCount: Int,
+    val manualCheckCount: Int,
+    val restrictedCount: Int,
+    val notNeededCount: Int,
+    val applicableTotal: Int,
+    val pendingSummary: List<String>,
+)
+
+data class WizardIntentSpec(
+    val action: String? = null,
+    val packageUri: Boolean = false,
+    val extraAppPackage: Boolean = false,
+    val componentPackage: String? = null,
+    val componentClass: String? = null,
+    val label: String,
+)
+
+/**
+ * Pure ordered intent fallback planner for permission wizard deep links.
+ * Unit-testable without Android framework classes.
+ */
+object PermissionIntentPlanner {
+    const val ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS = "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+    const val ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS = "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"
+    const val ACTION_APPLICATION_DETAILS_SETTINGS = "android.settings.APPLICATION_DETAILS_SETTINGS"
+    const val ACTION_MANAGE_OVERLAY_PERMISSION = "android.settings.action.MANAGE_OVERLAY_PERMISSION"
+    const val ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS = "android.settings.NOTIFICATION_POLICY_ACCESS_SETTINGS"
+    const val ACTION_USAGE_ACCESS_SETTINGS = "android.settings.USAGE_ACCESS_SETTINGS"
+    const val ACTION_NOTIFICATION_LISTENER_SETTINGS = "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"
+    const val ACTION_ACCESSIBILITY_SETTINGS = "android.settings.ACCESSIBILITY_SETTINGS"
+    const val ACTION_REQUEST_SCHEDULE_EXACT_ALARM = "android.settings.REQUEST_SCHEDULE_EXACT_ALARM"
+    const val ACTION_APP_NOTIFICATION_SETTINGS = "android.settings.APP_NOTIFICATION_SETTINGS"
+
+    private val huaweiLaunchSpecs = listOf(
+        WizardIntentSpec(
+            componentPackage = "com.huawei.systemmanager",
+            componentClass = "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            label = "Huawei App Launch",
+        ),
+        WizardIntentSpec(
+            componentPackage = "com.huawei.systemmanager",
+            componentClass = "com.huawei.systemmanager.optimize.process.ProtectActivity",
+            label = "Huawei Protected Apps",
+        ),
+        WizardIntentSpec(
+            componentPackage = "com.huawei.systemmanager",
+            componentClass = "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            label = "Huawei Startup Control",
+        ),
+        WizardIntentSpec(
+            componentPackage = "com.huawei.systemmanager",
+            componentClass = "com.huawei.systemmanager.optimize.bootstart.BootStartActivity",
+            label = "Huawei Boot Start",
+        ),
+    )
+
+    fun planFor(
+        stepId: WizardStepId,
+        sdkInt: Int,
+        isHuaweiOrHonor: Boolean,
+    ): List<WizardIntentSpec> {
+        val appDetails = WizardIntentSpec(
+            action = ACTION_APPLICATION_DETAILS_SETTINGS,
+            packageUri = true,
+            label = "App info",
+        )
+        return when (stepId) {
+            WizardStepId.BATTERY_EXEMPTION -> buildList {
+                // Direct per-app system dialog first (requires REQUEST_IGNORE_BATTERY_OPTIMIZATIONS in manifest)
+                add(
+                    WizardIntentSpec(
+                        action = ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        packageUri = true,
+                        label = "Battery exemption dialog",
+                    ),
+                )
+                add(
+                    WizardIntentSpec(
+                        action = ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                        label = "Battery optimization list",
+                    ),
+                )
+                if (isHuaweiOrHonor) {
+                    addAll(huaweiLaunchSpecs)
+                }
+                add(appDetails)
+            }
+
+            WizardStepId.HUAWEI_APP_LAUNCH -> buildList {
+                addAll(huaweiLaunchSpecs)
+                add(appDetails)
+            }
+
+            WizardStepId.OVERLAY -> listOf(
+                WizardIntentSpec(action = ACTION_MANAGE_OVERLAY_PERMISSION, packageUri = true, label = "Overlay for app"),
+                WizardIntentSpec(action = ACTION_MANAGE_OVERLAY_PERMISSION, label = "Overlay settings"),
+                appDetails,
+            )
+
+            WizardStepId.DND_ACCESS -> listOf(
+                WizardIntentSpec(action = ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS, packageUri = true, label = "DND access for app"),
+                WizardIntentSpec(action = ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS, label = "DND access"),
+                appDetails,
+            )
+
+            WizardStepId.USAGE_ACCESS -> listOf(
+                WizardIntentSpec(action = ACTION_USAGE_ACCESS_SETTINGS, packageUri = true, label = "Usage access for app"),
+                WizardIntentSpec(action = ACTION_USAGE_ACCESS_SETTINGS, label = "Usage access"),
+                appDetails,
+            )
+
+            WizardStepId.NOTIFICATION_LISTENER -> listOf(
+                WizardIntentSpec(action = ACTION_NOTIFICATION_LISTENER_SETTINGS, label = "Notification access"),
+                appDetails,
+            )
+
+            WizardStepId.ACCESSIBILITY_SERVICE -> listOf(
+                WizardIntentSpec(action = ACTION_ACCESSIBILITY_SETTINGS, label = "Accessibility settings"),
+                appDetails,
+            )
+
+            WizardStepId.EXACT_ALARMS -> if (sdkInt >= 31) {
+                listOf(
+                    WizardIntentSpec(action = ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri = true, label = "Exact alarms for app"),
+                    appDetails,
+                )
+            } else {
+                listOf(appDetails)
+            }
+
+            WizardStepId.NOTIFICATIONS -> if (sdkInt >= 26) {
+                listOf(
+                    WizardIntentSpec(action = ACTION_APP_NOTIFICATION_SETTINGS, extraAppPackage = true, label = "App notifications"),
+                    appDetails,
+                )
+            } else {
+                listOf(appDetails)
+            }
+
+            else -> listOf(appDetails)
+        }
+    }
+}
+

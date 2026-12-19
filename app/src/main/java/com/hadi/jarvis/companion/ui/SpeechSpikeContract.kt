@@ -7,6 +7,7 @@ sealed class SpikeModelStatus {
     data object NotDownloaded : SpikeModelStatus()
     data class Downloading(val bytesRead: Long, val totalBytes: Long?) : SpikeModelStatus()
     data object Verifying : SpikeModelStatus()
+    data class VerifyingProgress(val progress: Float) : SpikeModelStatus()
     data object Extracting : SpikeModelStatus()
     data class ReadyVerified(val sha256: String) : SpikeModelStatus()
     data class ReadyUnverified(val sha256: String) : SpikeModelStatus()
@@ -22,6 +23,10 @@ data class SpikeModelEntryUi(
     val status: SpikeModelStatus,
     val sizeBytes: Long? = null,
     val isActive: Boolean = false,
+    val isActivating: Boolean = false,
+    val isTesting: Boolean = false,
+    val testNote: String? = null,
+    val testFailed: Boolean = false,
 )
 
 data class SpeechSpikeUiState(
@@ -53,6 +58,8 @@ interface SpeechSpikeHost {
     fun downloadModel(id: String)
     fun importModel(id: String, uri: Uri)
     fun activateModel(id: String) {}
+    fun verifyModel(id: String) {}
+    fun cancelModelTask(id: String) {}
     fun deleteModel(id: String) {}
     fun testModel(id: String) {}
     fun downloadCustomModel(targetId: String, url: String, expectedSha256: String?) {}

@@ -10,12 +10,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -72,7 +73,10 @@ fun ConsoleScreen(
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size) {
+    val imeBottomPx = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current)
+    val imeVisible = imeBottomPx > 0
+
+    LaunchedEffect(messages.size, imeVisible) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -89,8 +93,7 @@ fun ConsoleScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .imePadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.ime))
             .padding(horizontal = JarvisSpacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -217,6 +220,7 @@ fun ConsoleScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
                     .padding(top = JarvisSpacing.xs)
                     .clip(RoundedCornerShape(JarvisRadius.xl))
                     .background(JarvisColors.GlassBase.copy(alpha = 0.84f))
@@ -290,7 +294,7 @@ fun ConsoleScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(88.dp).navigationBarsPadding())
+            Spacer(modifier = Modifier.height(if (imeVisible) 8.dp else 16.dp))
         }
     }
 }

@@ -14,6 +14,8 @@ data class WizardStepUi(
     val statusLabel: String,
     val isGranted: Boolean,
     val actionLabel: String,
+    val optional: Boolean = true,
+    val isManualCheck: Boolean = false,
 )
 
 interface LayersHost {
@@ -28,8 +30,11 @@ interface LayersHostProvider {
 
 interface PermissionWizardHost {
     val steps: StateFlow<List<WizardStepUi>>
+    val feedbackMessage: StateFlow<String?> get() = kotlinx.coroutines.flow.MutableStateFlow(null)
     fun refresh()
     fun openStepSettings(stepId: String)
+    fun openAppDetails() {}
+    fun dismissFeedback() {}
 }
 
 interface PermissionWizardHostProvider {

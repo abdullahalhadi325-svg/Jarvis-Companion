@@ -186,11 +186,11 @@ class ConversationControllerTest {
     }
 
     @Test
-    fun `watchdogs fire at 15s Thinking, 20s Working, and 35s Confirming`() = runTest {
+    fun `watchdogs fire at 90s Thinking, 20s Working, and 35s Confirming`() = runTest {
         // Thinking watchdog
         val h1 = Harness(this)
         h1.publish(JarvisEvent.TranscriptReady("hello"), "t1", this)
-        advanceTimeBy(15_000L)
+        advanceTimeBy(90_000L)
         runCurrent()
         assertEquals(JarvisState.Error(ConversationController.CAPTION_THINKING_TIMEOUT_BN), h1.controller.state.value)
         assertTrue(h1.published.any { it.turnId == "t1" && it.event == JarvisEvent.TurnCancelled(CancelReason.TIMEOUT) })

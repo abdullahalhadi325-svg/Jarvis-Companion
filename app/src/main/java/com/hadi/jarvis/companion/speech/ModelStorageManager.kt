@@ -34,13 +34,47 @@ sealed class VerificationOutcome {
 sealed class ModelStoragePhase {
     data class Downloading(val bytesRead: Long, val totalBytes: Long?) : ModelStoragePhase()
     data object Verifying : ModelStoragePhase()
+    data class VerifyingProgress(val progress: Float) : ModelStoragePhase()
     data object Extracting : ModelStoragePhase()
 }
 
 sealed class PersistedModelState {
     data object NotDownloaded : PersistedModelState()
-    data class ReadyVerified(val sha256: String) : PersistedModelState()
-    data class ReadyUnverified(val sha256: String) : PersistedModelState()
+    data class ReadyVerified(val sha256: String, val signatureMatched: Boolean = true) : PersistedModelState()
+    data class ReadyUnverified(val sha256: String, val signatureMatched: Boolean = true) : PersistedModelState()
+}
+
+object ModelVerificationMarker {
+    fun format(sha256: String, sizeBytes: Long, lastModifiedMs: Long): String =
+        "${sha256.trim().lowercase()}|$sizeBytes|$lastModifiedMs"
+
+    data class Parsed(val sha256: String, val sizeBytes: Long?, val lastModifiedMs: Long?)
+
+    fun parse(raw: String): Parsed? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val parts = trimmed.split('|')
+        val sha = parts[0].trim().lowercase()
+        if (sha.isEmpty()) return null
+        val size = parts.getOrNull(1)?.toLongOrNull()
+        val mtime = parts.getOrNull(2)?.toLongOrNull()
+        return Parsed(sha, size, mtime)
+    }
+
+    fun directorySignature(dir: File): Pair<Long, Long> {
+        val ignored = setOf(".ready_verified", ".ready_unverified", ".source_url")
+        val files = dir.walkTopDown()
+            .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
+            .toList()
+        val totalSize = files.sumOf { it.length() }
+        val maxMtime = files.maxOfOrNull { it.lastModified() } ?: 0L
+        return totalSize to maxMtime
+    }
+
+    fun matches(parsed: Parsed, sizeBytes: Long, lastModifiedMs: Long): Boolean {
+        if (parsed.sizeBytes == null || parsed.lastModifiedMs == null) return true // legacy marker
+        return parsed.sizeBytes == sizeBytes && parsed.lastModifiedMs == lastModifiedMs
+    }
 }
 
 sealed class ModelAcquisitionResult {
@@ -176,19 +210,117 @@ class ModelStorageManager(
 
     fun inspectState(id: String): PersistedModelState {
         val dir = entryDir(id)
-        if (!dir.isDirectory) return PersistedModelState.NotDownloaded
+        if (!dir.isDirectory || !hasPayloadFiles(dir)) return PersistedModelState.NotDownloaded
+
+        val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
 
         val verifiedMarker = File(dir, MARKER_VERIFIED)
-        if (verifiedMarker.isFile && hasPayloadFiles(dir)) {
-            return PersistedModelState.ReadyVerified(verifiedMarker.readText().trim())
+        if (verifiedMarker.isFile) {
+            val parsed = ModelVerificationMarker.parse(runCatching { verifiedMarker.readText() }.getOrDefault(""))
+            if (parsed != null) {
+                val matched = ModelVerificationMarker.matches(parsed, sigSize, sigMtime)
+                return if (matched) {
+                    PersistedModelState.ReadyVerified(parsed.sha256, true)
+                } else {
+                    PersistedModelState.ReadyUnverified(parsed.sha256, false)
+                }
+            }
         }
 
         val unverifiedMarker = File(dir, MARKER_UNVERIFIED)
-        if (unverifiedMarker.isFile && hasPayloadFiles(dir)) {
-            return PersistedModelState.ReadyUnverified(unverifiedMarker.readText().trim())
+        if (unverifiedMarker.isFile) {
+            val parsed = ModelVerificationMarker.parse(runCatching { unverifiedMarker.readText() }.getOrDefault(""))
+            if (parsed != null) {
+                val matched = ModelVerificationMarker.matches(parsed, sigSize, sigMtime)
+                return PersistedModelState.ReadyUnverified(parsed.sha256, matched)
+            }
         }
 
-        return PersistedModelState.NotDownloaded
+        return PersistedModelState.ReadyUnverified("", false)
+    }
+
+    /**
+     * Off-main, cancellable SHA-256 verification across payload files in [entryDir].
+     * Reuses cached marker when total size + mtime match unless [forceRehash] is true.
+     */
+    suspend fun verifyModel(
+        id: String,
+        expectedSha256: String?,
+        forceRehash: Boolean = false,
+        onPhase: (ModelStoragePhase) -> Unit = {},
+    ): ModelAcquisitionResult = withContext(Dispatchers.IO) {
+        val dir = entryDir(id)
+        if (!dir.isDirectory || !hasPayloadFiles(dir)) {
+            return@withContext ModelAcquisitionResult.Failed("Model files not found on disk")
+        }
+
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url")
+        val payloadFiles = dir.walkTopDown()
+            .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
+            .sortedBy { it.relativeTo(dir).path }
+            .toList()
+        if (payloadFiles.isEmpty()) {
+            return@withContext ModelAcquisitionResult.Failed("Model directory is empty")
+        }
+        val totalBytes = payloadFiles.sumOf { it.length() }
+        if (totalBytes <= 0L) {
+            return@withContext ModelAcquisitionResult.Failed("Model file is empty (0 bytes)")
+        }
+        val maxMtime = payloadFiles.maxOfOrNull { it.lastModified() } ?: 0L
+
+        if (!forceRehash) {
+            val existing = inspectState(id)
+            if (existing is PersistedModelState.ReadyVerified && existing.signatureMatched) {
+                if (expectedSha256 == null || existing.sha256.equals(expectedSha256.trim(), ignoreCase = true)) {
+                    return@withContext ModelAcquisitionResult.ReadyVerified(existing.sha256, dir)
+                }
+            } else if (existing is PersistedModelState.ReadyUnverified && existing.signatureMatched && existing.sha256.isNotEmpty() && expectedSha256 == null) {
+                return@withContext ModelAcquisitionResult.ReadyUnverified(existing.sha256, dir)
+            }
+        }
+
+        onPhase(ModelStoragePhase.VerifyingProgress(0f))
+        return@withContext try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(32 * 1024)
+            var hashedBytes = 0L
+            var lastPct = -1
+            for (file in payloadFiles) {
+                file.inputStream().use { input ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        digest.update(buffer, 0, read)
+                        hashedBytes += read
+                        val pct = ((hashedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onPhase(ModelStoragePhase.VerifyingProgress(pct / 100f))
+                        }
+                    }
+                }
+            }
+            val actualSha = digest.digest().joinToString(separator = "") { "%02x".format(it) }
+            val markerContent = ModelVerificationMarker.format(actualSha, totalBytes, maxMtime)
+            clearMarkers(dir)
+            if (expectedSha256 != null) {
+                val expected = expectedSha256.trim().lowercase()
+                if (actualSha != expected) {
+                    ModelAcquisitionResult.Failed("SHA-256 mismatch: expected ${expected.take(12)}…, got ${actualSha.take(12)}…")
+                } else {
+                    File(dir, MARKER_VERIFIED).writeText(markerContent)
+                    ModelAcquisitionResult.ReadyVerified(actualSha, dir)
+                }
+            } else {
+                File(dir, MARKER_UNVERIFIED).writeText(markerContent)
+                ModelAcquisitionResult.ReadyUnverified(actualSha, dir)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            ModelAcquisitionResult.Failed("Verify failed: ${t.message ?: t::class.java.simpleName}")
+        }
     }
 
     fun deleteModel(id: String): Boolean {
@@ -369,7 +501,8 @@ class ModelStorageManager(
                         runCatching { PiperTokensHelper.fetchAndCacheTokens(dir, targetFile, "$sourceUrl.json") }
                     }
                 }
-                File(dir, MARKER_VERIFIED).writeText(outcome.sha256)
+                val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
+                File(dir, MARKER_VERIFIED).writeText(ModelVerificationMarker.format(outcome.sha256, sigSize, sigMtime))
                 ModelAcquisitionResult.ReadyVerified(outcome.sha256, dir)
             }
 
@@ -384,7 +517,8 @@ class ModelStorageManager(
                         runCatching { PiperTokensHelper.fetchAndCacheTokens(dir, targetFile, "$sourceUrl.json") }
                     }
                 }
-                File(dir, MARKER_UNVERIFIED).writeText(outcome.sha256)
+                val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
+                File(dir, MARKER_UNVERIFIED).writeText(ModelVerificationMarker.format(outcome.sha256, sigSize, sigMtime))
                 ModelAcquisitionResult.ReadyUnverified(outcome.sha256, dir)
             }
         }

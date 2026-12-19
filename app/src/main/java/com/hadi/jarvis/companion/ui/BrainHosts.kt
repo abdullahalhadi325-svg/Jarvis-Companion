@@ -20,6 +20,11 @@ data class BrainModelEntryUi(
     val isBusy: Boolean,
     val progress: Float?,
     val failureReason: String?,
+    val isActive: Boolean = false,
+    val isActivating: Boolean = false,
+    val isTesting: Boolean = false,
+    val testNote: String? = null,
+    val testFailed: Boolean = false,
 )
 
 data class DeviceProfileBannerUi(
@@ -37,6 +42,10 @@ interface BrainModelsHost {
     fun deleteBrainModel(id: String)
     fun loadBrainModel(id: String)
     fun unloadBrainModels()
+    fun verifyBrainModel(id: String) {}
+    fun testBrainModel(id: String) {}
+    fun cancelBrainModelTask(id: String) {}
+    fun activateBrainModel(id: String) = loadBrainModel(id)
 }
 
 interface BrainModelsHostProvider {

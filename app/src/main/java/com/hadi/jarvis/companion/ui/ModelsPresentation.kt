@@ -28,6 +28,11 @@ data class ModelRowPresentation(
     val showImportAction: Boolean,
     val isReady: Boolean = false,
     val isActive: Boolean = false,
+    val showVerifyAction: Boolean = false,
+    val isActivating: Boolean = false,
+    val isTesting: Boolean = false,
+    val testNote: String? = null,
+    val testFailed: Boolean = false,
 )
 
 object ModelsPresentation {
@@ -103,7 +108,7 @@ object ModelsPresentation {
                 displayName = displayName,
                 roleLabel = role,
                 sizeLabel = sizeLabel,
-                stateLabel = "Verifying",
+                stateLabel = "Verifying…",
                 tone = ModelRowTone.ACTIVE,
                 isBusy = true,
                 determinateProgress = null,
@@ -111,6 +116,23 @@ object ModelsPresentation {
                 actionKind = ModelActionKind.NONE,
                 showImportAction = false,
             )
+
+            is SpikeModelStatus.VerifyingProgress -> {
+                val pct = (status.progress.coerceIn(0f, 1f) * 100f).toInt()
+                ModelRowPresentation(
+                    id = entry.id,
+                    displayName = displayName,
+                    roleLabel = role,
+                    sizeLabel = sizeLabel,
+                    stateLabel = "Verifying · $pct%",
+                    tone = ModelRowTone.ACTIVE,
+                    isBusy = true,
+                    determinateProgress = status.progress.coerceIn(0f, 1f),
+                    actionLabel = null,
+                    actionKind = ModelActionKind.NONE,
+                    showImportAction = false,
+                )
+            }
 
             SpikeModelStatus.Extracting -> ModelRowPresentation(
                 id = entry.id,
@@ -131,15 +153,25 @@ object ModelsPresentation {
                 displayName = displayName,
                 roleLabel = role,
                 sizeLabel = sizeLabel,
-                stateLabel = "Ready (verified)",
+                stateLabel = when {
+                    entry.isActivating -> "Activating…"
+                    entry.isTesting -> "Testing…"
+                    entry.isActive -> "Active · Ready (verified)"
+                    else -> "Ready (verified)"
+                },
                 tone = ModelRowTone.VERIFIED,
-                isBusy = false,
+                isBusy = entry.isActivating || entry.isTesting,
                 determinateProgress = null,
                 actionLabel = null,
                 actionKind = ModelActionKind.NONE,
                 showImportAction = false,
                 isReady = true,
                 isActive = entry.isActive,
+                showVerifyAction = false,
+                isActivating = entry.isActivating,
+                isTesting = entry.isTesting,
+                testNote = entry.testNote,
+                testFailed = entry.testFailed,
             )
 
             is SpikeModelStatus.ReadyUnverified -> ModelRowPresentation(
@@ -147,15 +179,27 @@ object ModelsPresentation {
                 displayName = displayName,
                 roleLabel = role,
                 sizeLabel = sizeLabel,
-                stateLabel = "Ready (unverified)",
+                stateLabel = when {
+                    entry.isActivating -> "Activating…"
+                    entry.isTesting -> "Testing…"
+                    entry.isActive && !entry.hasExpectedSha256 -> "Active · Ready (no pinned hash)"
+                    entry.isActive -> "Active · Ready (unverified)"
+                    !entry.hasExpectedSha256 -> "Ready (no pinned hash)"
+                    else -> "Ready (unverified)"
+                },
                 tone = ModelRowTone.UNVERIFIED,
-                isBusy = false,
+                isBusy = entry.isActivating || entry.isTesting,
                 determinateProgress = null,
                 actionLabel = null,
                 actionKind = ModelActionKind.NONE,
                 showImportAction = true,
                 isReady = true,
                 isActive = entry.isActive,
+                showVerifyAction = true,
+                isActivating = entry.isActivating,
+                isTesting = entry.isTesting,
+                testNote = entry.testNote,
+                testFailed = entry.testFailed,
             )
 
             is SpikeModelStatus.Failed -> ModelRowPresentation(
@@ -170,6 +214,8 @@ object ModelsPresentation {
                 actionLabel = "Retry",
                 actionKind = ModelActionKind.RETRY,
                 showImportAction = true,
+                testNote = entry.testNote,
+                testFailed = true,
             )
         }
     }

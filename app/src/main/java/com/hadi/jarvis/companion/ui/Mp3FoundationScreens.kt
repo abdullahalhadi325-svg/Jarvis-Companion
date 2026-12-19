@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
@@ -47,7 +49,6 @@ import com.hadi.jarvis.companion.core.AuditKind
 import com.hadi.jarvis.companion.core.LayerId
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -114,7 +115,7 @@ fun SettingsHubScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.ime))
             .padding(horizontal = JarvisSpacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -160,8 +161,7 @@ fun SettingsHubScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .navigationBarsPadding(),
+                    .weight(1f),
                 contentPadding = PaddingValues(bottom = if (showBackButton) 32.dp else 110.dp),
                 verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             ) {
@@ -395,7 +395,7 @@ fun LayersScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = { Text("Assistant Layers", style = MaterialTheme.typography.titleLarge) },
@@ -474,8 +474,11 @@ fun PermissionWizardScreen(
     modifier: Modifier = Modifier,
 ) {
     val steps by host.steps.collectAsStateWithLifecycle()
+    val feedback by host.feedbackMessage.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     var pendingFallbackStepId by remember { mutableStateOf<String?>(null) }
+    var deniedAttempts by remember { mutableStateOf(mapOf<String, Int>()) }
+    var showSummary by remember { mutableStateOf(false) }
 
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -484,9 +487,18 @@ fun PermissionWizardScreen(
         pendingFallbackStepId = null
         host.refresh()
         if (!granted && fallbackId != null) {
-            host.openStepSettings(fallbackId)
+            val count = (deniedAttempts[fallbackId] ?: 0) + 1
+            deniedAttempts = deniedAttempts + (fallbackId to count)
+            if (count >= 2) {
+                host.openAppDetails()
+            }
         }
     }
+
+    val applicableSteps = steps.filter { it.statusLabel != "NOT NEEDED" }
+    val grantedCount = applicableSteps.count { it.isGranted }
+    val manualCount = applicableSteps.count { it.isManualCheck }
+    val pendingSteps = applicableSteps.filter { !it.isGranted }
 
     DisposableEffect(lifecycleOwner, host) {
         val observer = LifecycleEventObserver { _, event ->
@@ -501,7 +513,7 @@ fun PermissionWizardScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = { Text("Permission Wizard", style = MaterialTheme.typography.titleLarge) },
@@ -532,7 +544,84 @@ fun PermissionWizardScreen(
             contentPadding = PaddingValues(vertical = JarvisSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
         ) {
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(JarvisSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+                    ) {
+                        Text(
+                            text = "$grantedCount / ${applicableSteps.size} granted" +
+                                if (manualCount > 0) " · $manualCount manual check" else "",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "Permissions only open when you tap. Optional steps can be skipped anytime.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs)) {
+                            OutlinedButton(
+                                onClick = { showSummary = true },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("wizard_finish_summary_button"),
+                            ) {
+                                Text("Finish & Summary")
+                            }
+                            OutlinedButton(
+                                onClick = host::openAppDetails,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("wizard_open_app_info_button"),
+                            ) {
+                                Text("App info")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!feedback.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = JarvisSpacing.md, vertical = JarvisSpacing.xs),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = feedback.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = host::dismissFeedback,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("OK")
+                            }
+                        }
+                    }
+                }
+            }
+
             items(steps, key = { it.id }) { step ->
+                val stepDeniedCount = deniedAttempts[step.id] ?: 0
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surface,
@@ -549,7 +638,7 @@ fun PermissionWizardScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                step.title,
+                                text = step.title + if (step.optional) " (Optional)" else "",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f),
@@ -557,39 +646,89 @@ fun PermissionWizardScreen(
                             Text(
                                 step.statusLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (step.isGranted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = when {
+                                    step.isGranted -> MaterialTheme.colorScheme.primary
+                                    step.isManualCheck -> MaterialTheme.colorScheme.tertiary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                             )
                         }
                         Text(step.plainReason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(step.settingsHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (!step.isGranted) {
-                            OutlinedButton(
-                                onClick = {
-                                    val runtimePerm = when (step.id) {
-                                        "MICROPHONE" -> Manifest.permission.RECORD_AUDIO
-                                        "NOTIFICATIONS" -> if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null
-                                        "ACTIVITY_RECOGNITION" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Manifest.permission.ACTIVITY_RECOGNITION else null
-                                        "LOCATION_OPTIONAL" -> Manifest.permission.ACCESS_FINE_LOCATION
-                                        else -> null
-                                    }
-                                    if (runtimePerm != null) {
-                                        pendingFallbackStepId = step.id
-                                        runtimePermissionLauncher.launch(runtimePerm)
-                                    } else {
-                                        host.openStepSettings(step.id)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("wizard_action_${step.id.lowercase()}"),
-                            ) {
-                                Text(step.actionLabel)
+                        if (stepDeniedCount >= 2 && !step.isGranted) {
+                            Text(
+                                text = "Blocked after 2 denials. Tap Open App info > Permissions to enable it manually.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        if (!step.isGranted && step.statusLabel != "NOT NEEDED") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val runtimePerm = when (step.id) {
+                                            "MICROPHONE" -> Manifest.permission.RECORD_AUDIO
+                                            "NOTIFICATIONS" -> if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null
+                                            "ACTIVITY_RECOGNITION" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Manifest.permission.ACTIVITY_RECOGNITION else null
+                                            "LOCATION_OPTIONAL" -> Manifest.permission.ACCESS_FINE_LOCATION
+                                            else -> null
+                                        }
+                                        if (runtimePerm != null && stepDeniedCount < 2) {
+                                            pendingFallbackStepId = step.id
+                                            runtimePermissionLauncher.launch(runtimePerm)
+                                        } else {
+                                            host.openStepSettings(step.id)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("wizard_action_${step.id.lowercase()}"),
+                                ) {
+                                    Text(if (stepDeniedCount >= 2) "Open App info" else step.actionLabel)
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSummary) {
+        val summaryText = if (pendingSteps.isEmpty()) {
+            "All applicable permissions are granted."
+        } else {
+            buildString {
+                append("$grantedCount of ${applicableSteps.size} granted. Still off or manual check:\n")
+                pendingSteps.forEach { p ->
+                    append("• ${p.title} (${p.statusLabel})\n")
+                }
+            }.trimEnd()
+        }
+        AlertDialog(
+            onDismissRequest = { showSummary = false },
+            title = { Text("Permission Summary") },
+            text = { Text(summaryText) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSummary = false
+                        onNavigateBack()
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Done")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showSummary = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Stay")
+                }
+            },
+        )
     }
 }
 
@@ -608,7 +747,7 @@ fun ActivityLogScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = { Text("Activity Log", style = MaterialTheme.typography.titleLarge) },
@@ -741,7 +880,7 @@ fun Mp3LayerConsoleScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
         topBar = {
             TopAppBar(
                 title = { Text("Layer Console", style = MaterialTheme.typography.titleLarge) },

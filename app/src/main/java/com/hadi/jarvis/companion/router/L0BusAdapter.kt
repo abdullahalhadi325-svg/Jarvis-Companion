@@ -87,6 +87,16 @@ class L0BusAdapter(
                             turnId = turnId,
                         )
                     }
+
+                    is L0Result.DirectReply -> {
+                        eventBus.publish(
+                            JarvisEvent.DirectReplyReady(
+                                textBn = result.textBn,
+                                source = ProposalSource.L0,
+                            ),
+                            turnId = turnId,
+                        )
+                    }
                 }
             }
 

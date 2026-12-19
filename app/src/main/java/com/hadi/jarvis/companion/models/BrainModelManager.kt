@@ -10,6 +10,8 @@ import java.net.URI
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +21,7 @@ sealed class BrainModelState {
     data object NotDownloaded : BrainModelState()
     data class Downloading(val bytesRead: Long, val totalBytes: Long?, val progress: Float?) : BrainModelState()
     data object Verifying : BrainModelState()
+    data class VerifyingProgress(val progress: Float) : BrainModelState()
     data class Ready(val file: File, val verified: Boolean, val isResident: Boolean = false) : BrainModelState()
     data class Failed(val reason: String) : BrainModelState()
 }
@@ -56,13 +59,88 @@ class BrainModelManager(
 
             if (file.isFile && file.length() > 0L) {
                 val markerVerified = File(dir, MARKER_VERIFIED)
-                val isVerified = markerVerified.isFile || (entry.sha256 != null && verifySha256(file, entry.sha256))
+                val isVerified = readMarkerMatches(markerVerified, file, entry.sha256)
                 updated[entry.id] = BrainModelState.Ready(file, isVerified, resident)
             } else {
                 updated[entry.id] = BrainModelState.NotDownloaded
             }
         }
         _modelStates.value = updated
+    }
+
+    /**
+     * Off-main, cancellable SHA-256 + GGUF magic header check with progress reporting.
+     * Reuses cached sha|size|mtime marker when unchanged unless [forceRehash] is true.
+     */
+    suspend fun verifyModel(
+        modelId: String,
+        forceRehash: Boolean = false,
+        onProgress: ((Float) -> Unit)? = null,
+    ): BrainModelState = withContext(Dispatchers.IO) {
+        val entry = catalogMap[modelId] ?: run {
+            val failed = BrainModelState.Failed("Model not found in catalog: $modelId")
+            updateState(modelId, failed)
+            return@withContext failed
+        }
+        val dir = File(modelsDir, entry.id)
+        val file = getModelFile(entry)
+        if (!file.isFile || file.length() <= 0L) {
+            val failed = BrainModelState.Failed("Model file missing on disk")
+            updateState(modelId, failed)
+            return@withContext failed
+        }
+        if (!hasValidGgufHeader(file)) {
+            File(dir, MARKER_VERIFIED).delete()
+            val failed = BrainModelState.Failed("Corrupt model: invalid GGUF magic header")
+            updateState(modelId, failed)
+            return@withContext failed
+        }
+        val markerFile = File(dir, MARKER_VERIFIED)
+        if (!forceRehash && readMarkerMatches(markerFile, file, entry.sha256)) {
+            val resident = engineBridge.loadedModelId == modelId && engineBridge.isLoaded()
+            val ready = BrainModelState.Ready(file, verified = true, isResident = resident)
+            updateState(modelId, ready)
+            return@withContext ready
+        }
+
+        updateState(modelId, BrainModelState.VerifyingProgress(0f))
+        onProgress?.invoke(0f)
+        try {
+            val computed = computeSha256WithProgress(file) { frac ->
+                updateState(modelId, BrainModelState.VerifyingProgress(frac))
+                onProgress?.invoke(frac)
+            }
+            if (entry.sha256 != null) {
+                val expected = entry.sha256.trim().lowercase()
+                if (!computed.equals(expected, ignoreCase = true)) {
+                    markerFile.delete()
+                    val failed = BrainModelState.Failed("SHA-256 mismatch: expected ${expected.take(12)}…, got ${computed.take(12)}…")
+                    updateState(modelId, failed)
+                    return@withContext failed
+                }
+            }
+            markerFile.writeText(formatMarker(computed, file))
+            val resident = engineBridge.loadedModelId == modelId && engineBridge.isLoaded()
+            val ready = BrainModelState.Ready(file, verified = entry.sha256 != null, isResident = resident)
+            updateState(modelId, ready)
+            ready
+        } catch (ce: CancellationException) {
+            refreshStates()
+            throw ce
+        } catch (t: Throwable) {
+            val failed = BrainModelState.Failed("Verify failed: ${t.message ?: t::class.java.simpleName}")
+            updateState(modelId, failed)
+            failed
+        }
+    }
+
+    fun getLastLoadFailureReason(modelId: String): String? {
+        val bridgeState = engineBridge.state.value
+        if (bridgeState is LlamaBridgeState.Error && bridgeState.modelId == modelId) {
+            return bridgeState.message
+        }
+        val state = _modelStates.value[modelId]
+        return (state as? BrainModelState.Failed)?.reason
     }
 
     fun getModelFile(entry: ModelManifestEntry): File {
@@ -161,9 +239,9 @@ class BrainModelManager(
                 partFile.copyTo(targetFile, overwrite = true)
                 partFile.delete()
             }
-            File(dir, MARKER_VERIFIED).writeText(computedHash)
+            File(dir, MARKER_VERIFIED).writeText(formatMarker(computedHash, targetFile))
 
-            updateState(modelId, BrainModelState.Ready(targetFile, verified = true, isResident = false))
+            updateState(modelId, BrainModelState.Ready(targetFile, verified = entry.sha256 != null, isResident = false))
             true
         } catch (ce: CancellationException) {
             partFile.delete()
@@ -233,9 +311,9 @@ class BrainModelManager(
                 partFile.copyTo(targetFile, overwrite = true)
                 partFile.delete()
             }
-            File(dir, MARKER_VERIFIED).writeText(computedHash)
+            File(dir, MARKER_VERIFIED).writeText(formatMarker(computedHash, targetFile))
 
-            updateState(modelId, BrainModelState.Ready(targetFile, verified = true, isResident = false))
+            updateState(modelId, BrainModelState.Ready(targetFile, verified = entry.sha256 != null, isResident = false))
             true
         } catch (ce: CancellationException) {
             partFile.delete()
@@ -261,14 +339,23 @@ class BrainModelManager(
     }
 
     suspend fun loadModel(modelId: String): Boolean {
-        val entry = catalogMap[modelId] ?: return false
+        val entry = catalogMap[modelId] ?: run {
+            updateState(modelId, BrainModelState.Failed("Model not found in catalog: $modelId"))
+            return false
+        }
         val file = getModelFile(entry)
-        if (!file.isFile) {
-            updateState(modelId, BrainModelState.Failed("Model file not found"))
+        if (!file.isFile || file.length() <= 0L) {
+            updateState(modelId, BrainModelState.Failed("Model file not found on disk"))
             return false
         }
         val loaded = engineBridge.loadModel(modelId, file)
-        refreshStates()
+        if (loaded) {
+            refreshStates()
+        } else {
+            val err = (engineBridge.state.value as? LlamaBridgeState.Error)?.message
+                ?: "Native model engine failed to load $modelId"
+            updateState(modelId, BrainModelState.Failed(err))
+        }
         return loaded
     }
 
@@ -291,7 +378,8 @@ class BrainModelManager(
         if (success) {
             onCaption?.invoke("মডেল প্রস্তুত।")
         } else {
-            onCaption?.invoke("মডেল লোড ব্যর্থ হয়েছে।")
+            val err = getLastLoadFailureReason(targetModelId) ?: "Unknown load error"
+            onCaption?.invoke("মডেল লোড ব্যর্থ: $err")
         }
         return success
     }
@@ -305,7 +393,7 @@ class BrainModelManager(
     private fun computeSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
-            val buf = ByteArray(8 * 1024)
+            val buf = ByteArray(16 * 1024)
             while (true) {
                 val read = input.read(buf)
                 if (read <= 0) break
@@ -315,8 +403,59 @@ class BrainModelManager(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun verifySha256(file: File, expected: String): Boolean {
-        return computeSha256(file).equals(expected.trim(), ignoreCase = true)
+    private suspend fun computeSha256WithProgress(file: File, onProgress: (Float) -> Unit): String {
+        val total = file.length().coerceAtLeast(1L)
+        val digest = MessageDigest.getInstance("SHA-256")
+        var readTotal = 0L
+        var lastPct = -1
+        file.inputStream().use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+                readTotal += read
+                val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 100)
+                if (pct != lastPct) {
+                    lastPct = pct
+                    onProgress(pct / 100f)
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hasValidGgufHeader(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        val header = ByteArray(4)
+        val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
+        return read == 4 &&
+            header[0] == 'G'.code.toByte() &&
+            header[1] == 'G'.code.toByte() &&
+            header[2] == 'U'.code.toByte() &&
+            header[3] == 'F'.code.toByte()
+    }
+
+    private fun formatMarker(sha256: String, file: File): String =
+        "${sha256.trim().lowercase()}|${file.length()}|${file.lastModified()}"
+
+    private fun readMarkerMatches(markerFile: File, file: File, expectedSha256: String?): Boolean {
+        if (!markerFile.isFile) return false
+        val raw = runCatching { markerFile.readText().trim() }.getOrDefault("")
+        if (raw.isEmpty()) return false
+        val parts = raw.split('|')
+        val sha = parts[0].trim().lowercase()
+        if (sha.isEmpty()) return false
+        if (expectedSha256 != null && !sha.equals(expectedSha256.trim(), ignoreCase = true)) {
+            return false
+        }
+        val size = parts.getOrNull(1)?.toLongOrNull()
+        val mtime = parts.getOrNull(2)?.toLongOrNull()
+        if (size != null && mtime != null) {
+            return size == file.length() && mtime == file.lastModified()
+        }
+        return true // legacy plain-sha marker
     }
 
     private fun fileNameFromUrl(url: String): String {

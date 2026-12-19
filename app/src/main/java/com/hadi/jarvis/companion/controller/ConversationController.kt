@@ -156,6 +156,16 @@ class ConversationController(
                     )
                 }
 
+                is JarvisEvent.DirectReplyReady -> {
+                    handleDirectReplyReadyLocked(
+                        event = event,
+                        turnId = turnId,
+                        nowMs = nowMs,
+                        publications = pendingPublications,
+                        journey = pendingJourney,
+                    )
+                }
+
                 is JarvisEvent.ConfirmationRequested -> {
                     handleConfirmationRequestedLocked(
                         event = event,
@@ -410,7 +420,7 @@ class ConversationController(
         val canAcceptState = current is JarvisState.Idle ||
             current is JarvisState.Listening ||
             current is JarvisState.Thinking
-        if (!canAcceptState || turnId.isNullOrBlank() || isTurnEndedLocked(turnId)) {
+        if (!canAcceptState || turnId.isNullOrBlank()) {
             recordRejectedLocked(event, turnId, nowMs, "illegal_state_or_ended_turn", journey)
             return
         }
@@ -424,6 +434,36 @@ class ConversationController(
             nowMs = nowMs,
             turnId = turnId,
             kind = "CLARIFICATION_${event.kind.name}",
+            journey = journey,
+        )
+        publications += JarvisEvent.CaptionChanged(event.textBn) to turnId
+    }
+
+    private fun handleDirectReplyReadyLocked(
+        event: JarvisEvent.DirectReplyReady,
+        turnId: String?,
+        nowMs: Long,
+        publications: MutableList<Pair<JarvisEvent, String?>>,
+        journey: MutableList<JourneyEntry>,
+    ) {
+        val current = _state.value
+        val canAcceptState = current is JarvisState.Idle ||
+            current is JarvisState.Listening ||
+            current is JarvisState.Thinking
+        if (!canAcceptState || turnId.isNullOrBlank() || isTurnEndedLocked(turnId)) {
+            recordRejectedLocked(event, turnId, nowMs, "illegal_state_or_ended_turn", journey)
+            return
+        }
+        adoptTurnIfNeededLocked(turnId, publications)
+        cancelTimersLocked()
+        activeTurnId = null
+        stillThinkingEmittedForTurn = false
+        rememberFinishedTurnLocked(turnId)
+        transitionStateLocked(
+            newState = JarvisState.Idle,
+            nowMs = nowMs,
+            turnId = turnId,
+            kind = "DIRECT_REPLY_${event.source.name}",
             journey = journey,
         )
         publications += JarvisEvent.CaptionChanged(event.textBn) to turnId
@@ -910,7 +950,7 @@ class ConversationController(
     companion object {
         const val DEFAULT_LISTENING_TIMEOUT_MS = 10_000L
         const val DEFAULT_STILL_THINKING_DELAY_MS = 1_200L
-        const val DEFAULT_THINKING_WATCHDOG_MS = 15_000L
+        const val DEFAULT_THINKING_WATCHDOG_MS = 90_000L
         const val DEFAULT_WORKING_WATCHDOG_MS = 20_000L
         const val DEFAULT_CONFIRMING_WATCHDOG_MS = 35_000L
 
