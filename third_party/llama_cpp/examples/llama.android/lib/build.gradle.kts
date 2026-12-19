@@ -87,7 +87,7 @@ val fetchLlamaVendor by tasks.registering {
             vendorRoot.mkdirs()
             val tar = ProcessBuilder(
                 "tar", "-xzf", tmp.absolutePath, "-C", vendorRoot.absolutePath,
-                "--strip-components=1", "--wildcards",
+                "--strip-components=1", "--exclude=*/examples/*", "--wildcards",
                 "*/CMakeLists.txt", "*/LICENSE", "*/licenses/*", "*/cmake/*",
                 "*/ggml/*", "*/src/*", "*/include/*", "*/common/*", "*/vendor/*",
             ).inheritIO().start()
@@ -96,7 +96,32 @@ val fetchLlamaVendor by tasks.registering {
         }
     }
 }
-tasks.named("preBuild") { dependsOn(fetchLlamaVendor) }
+// The vendor fetch can restore upstream logging.h, whose
+// __android_log_is_loggable call needs API 30 while minSdk is 29
+// (Huawei P30 / Android 10). Re-apply the API-29 guard after every
+// fetch, idempotently, before CMake configure/build.
+val patchLlamaLoggingGuard by tasks.registering {
+    dependsOn(fetchLlamaVendor)
+    doLast {
+        val header = projectDir.resolve("src/main/cpp/logging.h")
+        check(header.exists()) { "logging.h missing: $header" }
+        run {
+            val original = header.readText()
+            val patched = original.replace(
+                Regex("""__android_log_is_loggable\s*\([^()]*\)"""),
+                "(prio >= LOG_MIN_LEVEL)"
+            )
+            if (patched != original) {
+                header.writeText(patched)
+                println("Patched logging.h: API-29 guard re-applied after vendor fetch")
+            }
+            check(!header.readText().contains("__android_log_is_loggable(")) {
+                "logging.h still calls __android_log_is_loggable (API 30) with minSdk 29"
+            }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(patchLlamaLoggingGuard) }
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
     doFirst { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CONFIGURE_CMAKE_START") }
     doLast { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CONFIGURE_CMAKE_DONE") }
@@ -106,4 +131,4 @@ tasks.matching { it.name.startsWith("buildCMake") }.configureEach {
     doLast { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::BUILD_CMAKE_DONE") }
 }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }
-    .configureEach { dependsOn(fetchLlamaVendor) }
+    .configureEach { dependsOn(patchLlamaLoggingGuard) }
