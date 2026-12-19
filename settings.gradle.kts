@@ -39,6 +39,14 @@ gradle.buildFinished {
             msg.lineSequence().filter { it.isNotBlank() }.take(25).forEach { line ->
                 println("::error::BUILD_FAILURE[$depth] " + line.take(900))
             }
+            cause.suppressed.forEach { sup ->
+                println("::error::SUPPRESSED " + (sup.message ?: sup.javaClass.name).take(900))
+            }
+            if (depth == 3) {
+                cause.stackTrace.take(15).forEach { el ->
+                    println("::error::STACK $el")
+                }
+            }
             cause = cause.cause
             depth++
         }
