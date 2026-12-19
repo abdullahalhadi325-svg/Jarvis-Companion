@@ -334,7 +334,8 @@ class BrainModelManager(
             if (entry.sha256 != null) {
                 val expected = entry.sha256.trim().lowercase()
                 if (!computedHash.equals(expected, ignoreCase = true)) {
-                    updateState(modelId, BrainModelState.Failed("Import failed: SHA-256 mismatch with catalog (kept .part; Delete to restart)"))
+                    partFile.delete()
+                    updateState(modelId, BrainModelState.Failed("Import failed: SHA-256 mismatch with catalog"))
                     return@withContext false
                 }
             }

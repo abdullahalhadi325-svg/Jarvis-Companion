@@ -28,10 +28,10 @@ class JarvisBootReceiver : BroadcastReceiver() {
             }
         }
 
-        // Reschedule prayer/reminder alarms directly (alarm receiver is
-        // not exported, so no broadcast surface for fake alarms).
+        // Reschedule prayer/reminder alarms via composition-root hook
+        // (alarm receiver stays unexported; no fake-alarm surface).
         runCatching {
-            com.hadi.jarvis.companion.prayer.AlarmScheduler.rescheduleAllPersisted(context)
+            com.hadi.jarvis.companion.core.AlarmRescheduleHook.handler?.invoke(context)
         }
     }
 

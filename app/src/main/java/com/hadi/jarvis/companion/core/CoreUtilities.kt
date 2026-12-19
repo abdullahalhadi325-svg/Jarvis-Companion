@@ -232,3 +232,9 @@ object SensitivityScreen {
         return out
     }
 }
+
+/** Composition-root hook so speech boot receiver can reschedule alarms without referencing prayer. */
+object AlarmRescheduleHook {
+    @Volatile
+    var handler: ((android.content.Context) -> Unit)? = null
+}

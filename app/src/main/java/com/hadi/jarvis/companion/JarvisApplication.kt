@@ -300,6 +300,9 @@ class JarvisApplication :
 
     override fun onCreate() {
         super.onCreate()
+        com.hadi.jarvis.companion.core.AlarmRescheduleHook.handler = { ctx ->
+            com.hadi.jarvis.companion.prayer.AlarmScheduler.rescheduleAllPersisted(ctx)
+        }
         val measurementLog = MeasurementLog()
         val storageManager = ModelStorageManager(
             filesDir = filesDir,
