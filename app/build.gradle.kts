@@ -71,6 +71,11 @@ android {
   buildFeatures {
     compose = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
