@@ -212,6 +212,7 @@ class BrainModelManager(
                     var bytesRead = startBytes
                     var lastEmitted = startBytes
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)

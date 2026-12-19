@@ -414,6 +414,11 @@ class ModelStorageManager(
                         }
                     }
                     onPhase(ModelStoragePhase.Downloading(bytesRead, totalBytes))
+                    if (totalBytes != null && bytesRead < totalBytes) {
+                        return@withContext ModelAcquisitionResult.Failed(
+                            "Download cut short at ${bytesRead / (1024L * 1024L)} MB — progress kept, tap Download to resume",
+                        )
+                    }
                 }
             }
 
