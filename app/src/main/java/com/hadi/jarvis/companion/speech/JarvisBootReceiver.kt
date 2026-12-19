@@ -21,18 +21,18 @@ class JarvisBootReceiver : BroadcastReceiver() {
         val wakeEnabled = prefs.getBoolean(KEY_WAKE_ON_BOOT, false)
         if (wakeEnabled) {
             runCatching {
-                val serviceIntent = Intent(context, WakeListeningService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(serviceIntent)
-                } else {
-                    context.startService(serviceIntent)
-                }
+                WakeListeningService.start(
+                    context,
+                    prefs.getFloat("kws_threshold", 0.45f),
+                )
             }
         }
 
-        // Notify in-process scheduler listeners to reschedule prayer/routine alarms.
-        val rescheduleIntent = Intent(ACTION_RESCHEDULE_ALARMS).setPackage(context.packageName)
-        context.sendBroadcast(rescheduleIntent)
+        // Reschedule prayer/reminder alarms directly (alarm receiver is
+        // not exported, so no broadcast surface for fake alarms).
+        runCatching {
+            com.hadi.jarvis.companion.prayer.AlarmScheduler.rescheduleAllPersisted(context)
+        }
     }
 
     companion object {

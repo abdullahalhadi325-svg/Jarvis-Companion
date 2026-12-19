@@ -108,7 +108,7 @@ fun NotificationsFeatureScreen(
 
         GlassSectionHeader(title = "Standing reply rules")
         GlassCard {
-            GlassInputField(value = rulePkg, onValueChange = { rulePkg = it }, label = "App package")
+            GlassInputField(value = rulePkg, onValueChange = { rulePkg = it }, label = "App package | allowed senders (comma separated)")
             GlassInputField(value = ruleTpl, onValueChange = { ruleTpl = it }, label = "Bangla reply template")
             GlassPillButton(
                 label = "Add standing rule",

@@ -302,6 +302,22 @@ class PrayerRoutineManager(
 
     fun qazaSnapshot(): Map<PrayerName, Int> = qazaCounts.toMap()
 
+    fun restoreQaza(counts: Map<PrayerName, Int>) {
+        counts.forEach { (prayer, count) ->
+            if (prayer != PrayerName.SUNRISE) qazaCounts[prayer] = count.coerceAtLeast(0)
+        }
+    }
+
+    fun restoreFocus(state: FocusLockState) {
+        focusState = if (state.active && clockMs() < state.expiresEpochMs) state else FocusLockState()
+    }
+
+    fun clearAll() {
+        qazaCounts.keys.forEach { qazaCounts[it] = 0 }
+        routines.clear()
+        focusState = FocusLockState()
+    }
+
     /** Routines reject RED steps automatically so unattended routines never send/delete/spend. */
     fun registerRoutine(rule: RoutineRule): Boolean {
         if (rule.steps.any { it.second == FenceLevel.RED }) {

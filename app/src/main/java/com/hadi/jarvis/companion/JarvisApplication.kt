@@ -67,6 +67,19 @@ import com.hadi.jarvis.companion.core.EventBus
 import com.hadi.jarvis.companion.core.JarvisEvent
 import com.hadi.jarvis.companion.phone.AndroidPhoneServiceAdapter
 import com.hadi.jarvis.companion.tools.ToolExecutor
+import com.hadi.jarvis.companion.core.ReceiptOutcome
+import com.hadi.jarvis.companion.core.SensitivityScreen
+import com.hadi.jarvis.companion.router.RouterPath
+import com.hadi.jarvis.companion.router.SlmTokenSource
+import com.hadi.jarvis.companion.screen.ScreenActionKind
+import com.hadi.jarvis.companion.screen.ScreenActionOutcome
+import com.hadi.jarvis.companion.screen.ScreenActionRequest
+import com.hadi.jarvis.companion.tools.ExpandedToolSpec
+import com.hadi.jarvis.companion.tools.ParamSpec
+import com.hadi.jarvis.companion.tools.ToolDefinition
+import com.hadi.jarvis.companion.tools.ToolExecutionOutcome
+import com.hadi.jarvis.companion.tools.ToolHandler
+import kotlinx.coroutines.flow.collect
 import com.hadi.jarvis.companion.diagnostics.BatteryRunKind
 import com.hadi.jarvis.companion.diagnostics.ColdWarm
 import com.hadi.jarvis.companion.diagnostics.JourneyEventType
@@ -292,7 +305,16 @@ class JarvisApplication :
             filesDir = filesDir,
             contentResolver = contentResolver,
         )
-        val speechEngine: SpeechSpikeEngine = SherpaSpeechEngine()
+        // Live mic/TTS level sink, wired to bus + orb once they exist (audit P0:
+        // onTtsLevel was an empty lambda, orb never beat with speech).
+        val voiceLevelSink = AtomicReference<(Float) -> Unit> { }
+        val sherpaEngine = SherpaSpeechEngine(
+            onTtsLevel = { level -> voiceLevelSink.get().invoke(level) },
+            onMicLevel = { level -> voiceLevelSink.get().invoke(level) },
+        )
+        val speechEngine: SpeechSpikeEngine = sherpaEngine
+        sherpaEngine.ttsSpeed = getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+            .getFloat("tts_speed", 1.0f)
         val orbController = OrbOverlayController(
             appContext = this,
             measurementSink = OrbMeasurementSink { tag, message ->
@@ -304,6 +326,7 @@ class JarvisApplication :
 
         lateinit var speechCoordinator: AppSpeechSpikeCoordinator
         lateinit var wakeCoordinator: AppWakeMeasureCoordinator
+        lateinit var voiceLoop: AppVoiceLoopCoordinator
         lateinit var listeningCtrl: AppWakeListeningController
         lateinit var phase1AudioPipeline: AudioPipeline
 
@@ -368,6 +391,7 @@ class JarvisApplication :
             orbController = orbController,
             journeyLog = journeyLog,
             measurementLog = measurementLog,
+            onProductionWake = { voiceLoop.onWakeDetected() },
         )
         wakeMeasureHost = wakeCoordinator
 
@@ -384,6 +408,8 @@ class JarvisApplication :
             eventBus = phase1Bus,
             journeyLog = phase1JourneyLog,
             monotonicClockMs = SystemClock::elapsedRealtime,
+            expectSpeechAfterReply = true,
+            listeningTimeoutMs = 30_000L,
         )
         val rawAudioSource = AndroidAudioFrameSource(this)
         val arbitratedAudioSource = ArbitratedAudioFrameSource(
@@ -423,6 +449,57 @@ class JarvisApplication :
             preferencesStore = onlinePrefsStore,
             monotonicClockMs = SystemClock::elapsedRealtime,
         )
+        val screenGuardRef = AtomicReference<ScreenControlGuard?>(null)
+        val screenToolDefinition = ToolDefinition(
+            name = ExpandedToolSpec.TOOL_CONTROL_SCREEN,
+            fence = FenceLevel.CONFIRM,
+            paramSpec = ParamSpec.SAFE_TEXT_PARAMS,
+            confirmationSummaryProvider = { params ->
+                "স্ক্রিনে '${params["action"] ?: "action"}' ${params["label"] ?: ""} চালানোর অনুমতি দিন।"
+            },
+            handler = ToolHandler { params, _ ->
+                val guard = screenGuardRef.get()
+                    ?: return@ToolHandler ToolExecutionOutcome.Refused("Screen control is not ready yet.")
+                val kind = when ((params["action"] ?: "").lowercase(Locale.US)) {
+                    "tap", "click" -> ScreenActionKind.TAP
+                    "scroll" -> ScreenActionKind.SCROLL
+                    "type" -> ScreenActionKind.TYPE
+                    "back" -> ScreenActionKind.BACK
+                    "home" -> ScreenActionKind.HOME
+                    "read" -> ScreenActionKind.READ
+                    else -> return@ToolHandler ToolExecutionOutcome.Refused(
+                        "Unknown screen action '${params["action"]}'. Use tap/scroll/type/back/home/read.",
+                    )
+                }
+                val snapshot = JarvisAccessibilityService.snapshot()
+                if (snapshot.packageName.isBlank()) {
+                    return@ToolHandler ToolExecutionOutcome.Refused(
+                        "Accessibility Service is off or no window is available. Enable it in Permissions.",
+                    )
+                }
+                guard.startTask()
+                val outcome = guard.executeAction(
+                    request = ScreenActionRequest(
+                        packageName = snapshot.packageName,
+                        kind = kind,
+                        targetLabel = params["label"] ?: "",
+                        typedText = params["text"],
+                        // ToolExecutor already collected owner confirmation (CONFIRM fence).
+                        voiceConfirmed = true,
+                        confirmedTap = false,
+                    ),
+                    beforeSnapshotProvider = { JarvisAccessibilityService.snapshot() },
+                    performer = { req -> JarvisAccessibilityService.perform(req) },
+                    afterSnapshotProvider = { JarvisAccessibilityService.snapshot() },
+                )
+                when (outcome) {
+                    is ScreenActionOutcome.Verified -> ToolExecutionOutcome.Verified(outcome.captionBn)
+                    is ScreenActionOutcome.HeldForTap -> ToolExecutionOutcome.Refused(outcome.captionBn)
+                    is ScreenActionOutcome.Refused -> ToolExecutionOutcome.Refused(outcome.captionBn)
+                    is ScreenActionOutcome.Stopped -> ToolExecutionOutcome.Failed(outcome.captionBn)
+                }
+            },
+        )
         val phase1ToolExecutor = ToolExecutor(
             eventBus = phase1Bus,
             phoneAdapter = phoneAdapter,
@@ -432,6 +509,7 @@ class JarvisApplication :
             monotonicClockMs = SystemClock::elapsedRealtime,
             onlineToolPolicy = onlinePrefsStore,
             onlineActionLogSink = onlineActionLogStore,
+            extraDefinitions = listOf(screenToolDefinition),
         )
         val llamaBridge = RealLlamaEngineBridge(
             context = this,
@@ -451,22 +529,49 @@ class JarvisApplication :
             onlineAvailability = onlineCircuitBreaker,
             journeyLog = phase1JourneyLog,
             clock = SystemClock::elapsedRealtime,
+            slmSource = object : SlmTokenSource {
+                override suspend fun classifyToJson(
+                    systemPrompt: String,
+                    userText: String,
+                    maxTokens: Int,
+                ): String? {
+                    // SLM classifies only when it is the resident model; it
+                    // never writes prose replies (plan §1).
+                    val residentId = llamaBridge.loadedModelId ?: return null
+                    val residentKind = brainEntries.firstOrNull { it.id == residentId }?.kind
+                    if (residentKind != "slm-router" || !llamaBridge.isLoaded()) return null
+                    val sb = StringBuilder()
+                    runCatching {
+                        llamaBridge.generate("$systemPrompt\n$userText", maxTokens).collect { sb.append(it) }
+                    }.getOrNull() ?: return null
+                    return sb.toString().takeIf { it.isNotBlank() }
+                }
+            },
         )
         val localLlmEngine = LocalLlmEngine(
             tokenSource = object : LocalTokenStreamSource {
                 override fun isModelLoaded(): Boolean = llamaBridge.isLoaded()
                 override fun generateTokens(formattedPrompt: String, maxTokens: Int): Flow<String> =
                     llamaBridge.generate(formattedPrompt, maxTokens)
-                override fun cancelGeneration() = llamaBridge.unloadModel()
+                override fun cancelGeneration() = llamaBridge.cancelGeneration()
             },
             journeyLog = phase1JourneyLog,
             clock = SystemClock::elapsedRealtime,
         )
+        val onlineTurnRef = AtomicReference<String?>(null)
         val onlineDriver = OnlineBrainDriverImpl(
             keyVault = onlineKeyVault,
             preferencesStore = onlinePrefsStore,
             circuitBreaker = onlineCircuitBreaker,
             clock = SystemClock::elapsedRealtime,
+            toolDispatcher = { proposal, hasExternal, intentTool ->
+                phase1ToolExecutor.executeProposalAndAwait(
+                    proposal = proposal,
+                    hasExternalSegments = hasExternal,
+                    userDerivedIntentTool = intentTool,
+                    turnId = onlineTurnRef.get(),
+                )
+            },
         )
 
         // Final3: L0 no-match escalation is really wired (was null -> dead-end
@@ -482,58 +587,123 @@ class JarvisApplication :
             escalateNoMatch = { turnId, text ->
                 phase1Scope.launch(Dispatchers.Default) {
                     val tid = turnId ?: "turn-${SystemClock.elapsedRealtime()}"
-                    fun replyBn(msg: String) {
+                    fun replyBn(msg: String, source: ProposalSource = ProposalSource.LOCAL_LLM) {
                         phase1Bus.publish(
-                            JarvisEvent.DirectReplyReady(textBn = msg, source = ProposalSource.LOCAL_LLM),
+                            JarvisEvent.DirectReplyReady(textBn = msg, source = source),
                             turnId = turnId,
                         )
                     }
                     try {
-                        // 1) Local LLM, auto-loading a downloaded model if needed.
-                        if (!llamaBridge.isLoaded()) {
-                            brainModelManager.refreshStates()
-                            val readyId = brainEntries.firstOrNull { entry ->
+                        // Sensitive fence first: OTP/PIN/password turns never
+                        // leave the phone, whatever the router says.
+                        val sensitive = SensitivityScreen.screen(text).isSensitive
+                        brainModelManager.refreshStates()
+                        fun readyKind(kind: String): Boolean = brainEntries.any { entry ->
+                            entry.kind == kind &&
                                 brainModelManager.modelStates.value[entry.id] is BrainModelState.Ready
-                            }?.id
-                            if (readyId != null) {
-                                brainModelManager.swapToModel(readyId)
-                            }
                         }
-                        if (llamaBridge.isLoaded()) {
-                            val tierLabel = runCatching { deviceProfiler.profile().tier.displayName }
-                                .getOrDefault("8GB")
-                            val result = localLlmEngine.generate(
-                                turnId = tid,
-                                segments = listOf(TaggedSegment(SegmentTag.USER, text)),
-                                budget = LocalLlmBudgetPolicy.forTier(tierLabel),
-                            )
-                            if (result is LocalLlmResult.Answered && result.fullText.isNotBlank()) {
-                                replyBn(result.fullText.trim())
+                        val residentKind = llamaBridge.loadedModelId?.let { id ->
+                            brainEntries.firstOrNull { it.id == id }?.kind
+                        }
+                        val toolLike = listOf(
+                            "খোল", "চালু", "বন্ধ", "টর্চ", "ভলিউম", "স্ক্রল", "ট্যাপ",
+                            "open", "torch", "volume", "scroll", "tap",
+                        ).any { text.lowercase(Locale.US).contains(it) }
+                        val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        val batteryPct = battery?.let { b ->
+                            val level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                            val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                            if (level >= 0 && scale > 0) level * 100 / scale else null
+                        }
+                        val decision = slmRouter.decide(
+                            RouterInputs(
+                                userText = text,
+                                complexity = if (toolLike) TaskComplexity.UNKNOWN else TaskComplexity.CONVERSATION,
+                                isSensitive = sensitive,
+                                slmReady = residentKind == "slm-router" && llamaBridge.isLoaded(),
+                                localLlmReady = readyKind("local-llm"),
+                                is4GbTier = runCatching {
+                                    deviceProfiler.profile().tier == DeviceHardwareTier.TIER_4GB
+                                }.getOrDefault(false),
+                                batteryPercent = batteryPct,
+                                isCharging = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ==
+                                    BatteryManager.BATTERY_STATUS_CHARGING,
+                            ),
+                        )
+                        when (decision.path) {
+                            RouterPath.ASK_USER, RouterPath.CLAUDE_OVERSIGHT -> {
+                                replyBn(
+                                    decision.captionBn.ifBlank {
+                                        "এটা আমি এখন নিজে করতে পারছি না। আরেকটু স্পষ্ট করে বলুন।"
+                                    },
+                                )
                                 return@launch
                             }
+                            RouterPath.SLM_LIGHT -> {
+                                val proposal = decision.proposal
+                                if (proposal != null) {
+                                    phase1Bus.publish(JarvisEvent.ToolProposed(proposal), turnId = turnId)
+                                    return@launch
+                                }
+                            }
+                            else -> Unit
                         }
-                        // 2) Online failover (Gemini -> OpenRouter -> Groq inside driver).
-                        val online = onlineDriver.executeTurn(
-                            request = OnlineTurnRequest(
-                                turnId = tid,
-                                userInstruction = text,
-                                taggedContextSegments = listOf(TaggedSegment(SegmentTag.USER, text)),
-                                isSensitive = false,
-                            ),
-                            onProviderTrying = { _, _, _ -> },
-                            onProviderChanged = { },
-                            onTextDelta = { _, _, _ -> },
-                            onSentenceReady = { _, _ -> },
-                            onFinalStatusCaption = { },
-                        )
-                        if (online is OnlineTurnResult.Answered && online.fullText.isNotBlank()) {
-                            phase1Bus.publish(
-                                JarvisEvent.DirectReplyReady(textBn = online.fullText.trim(), source = ProposalSource.ONLINE),
-                                turnId = turnId,
+                        // Local LLM for prose: prefer the local-llm model, never
+                        // the SLM router model as the speaking brain.
+                        if (decision.path != RouterPath.ONLINE) {
+                            if (residentKind != "local-llm" || !llamaBridge.isLoaded()) {
+                                val llmId = brainEntries.firstOrNull { entry ->
+                                    entry.kind == "local-llm" &&
+                                        brainModelManager.modelStates.value[entry.id] is BrainModelState.Ready
+                                }?.id
+                                if (llmId != null) brainModelManager.swapToModel(llmId)
+                            }
+                            if (llamaBridge.isLoaded() &&
+                                brainEntries.firstOrNull { it.id == llamaBridge.loadedModelId }?.kind == "local-llm"
+                            ) {
+                                val tierLabel = runCatching { deviceProfiler.profile().tier.displayName }
+                                    .getOrDefault("8GB")
+                                val result = localLlmEngine.generate(
+                                    turnId = tid,
+                                    segments = listOf(TaggedSegment(SegmentTag.USER, text)),
+                                    budget = LocalLlmBudgetPolicy.forTier(tierLabel),
+                                )
+                                if (result is LocalLlmResult.Answered && result.fullText.isNotBlank()) {
+                                    replyBn(result.fullText.trim())
+                                    return@launch
+                                }
+                            }
+                        }
+                        if (sensitive) {
+                            replyBn(
+                                "এটা সংবেদনশীল তথ্য — অনলাইনে পাঠাব না। অফলাইন মডেল (Qwen3 1.7B) " +
+                                    "Models পাতা থেকে ডাউনলোড করে Use চাপুন, তারপর আবার বলুন।",
                             )
                             return@launch
                         }
-                        // 3) Honest explanation + one clear next action.
+                        // Online failover (Gemini -> OpenRouter -> Groq inside driver).
+                        onlineTurnRef.set(turnId)
+                        val online = try {
+                            onlineDriver.executeTurn(
+                                request = OnlineTurnRequest(
+                                    turnId = tid,
+                                    userInstruction = text,
+                                    taggedContextSegments = listOf(TaggedSegment(SegmentTag.USER, text)),
+                                    isSensitive = sensitive,
+                                ),
+                                onProviderTrying = { _, _, _ -> },
+                                onProviderChanged = { },
+                                onTextDelta = { _, _, _ -> },
+                                onSentenceReady = { _, _ -> },
+                                onFinalStatusCaption = { },
+                            )
+                        } finally {
+                            onlineTurnRef.set(null)
+                        }
+                        if (online is OnlineTurnResult.Answered && online.fullText.isNotBlank()) {
+                            replyBn(online.fullText.trim(), ProposalSource.ONLINE)
+                            return@launch
+                        }
                         val reason = (online as? OnlineTurnResult.Failed)?.reasonBn
                         replyBn(
                             "দুঃখিত, এখন উত্তর দিতে পারছি না। " +
@@ -595,6 +765,27 @@ class JarvisApplication :
         appPhase1Host.attachToBus()
         phase1Host = appPhase1Host
 
+        // Production voice loop (audit P0): Talk/wake -> Sherpa VAD+STT ->
+        // conversation bus -> Piper TTS, with live orb level. AudioPipeline
+        // must not also open the mic.
+        phase1AudioPipeline.externalVoiceLoopOwnsMic = true
+        voiceLoop = AppVoiceLoopCoordinator(
+            appContext = this,
+            scope = phase1Scope,
+            eventBus = phase1Bus,
+            micArbiter = micArbiter,
+            storageManager = storageManager,
+            speechEngine = speechEngine,
+            listeningController = listeningCtrl,
+            stopSpikeMic = { speechCoordinator.stopSpikeMicInsideArbiter("Voice loop Talk") },
+            orbController = orbController,
+        )
+        voiceLoop.attachToBus()
+        voiceLevelSink.set { level ->
+            phase1Bus.publish(JarvisEvent.VoiceLevelChanged(level), turnId = voiceLoop.activeTurnId())
+            orbController.setLiveVoiceLevel(level)
+        }
+
         // --- Mega Packet 3 Foundations & Layer Wiring (all sensitive layers default OFF) ---
         val auditPrefs = getSharedPreferences("jarvis_mp3_audit", Context.MODE_PRIVATE)
         val layerPrefs = getSharedPreferences("jarvis_mp3_layers", Context.MODE_PRIVATE)
@@ -607,6 +798,7 @@ class JarvisApplication :
         val organizerEngine = FileOrganizerEngine(recycleDir = File(filesDir, "recycle_bin"))
         val notificationHub = NotificationHub()
         val screenGuard = ScreenControlGuard(auditLog = auditLog)
+        screenGuardRef.set(screenGuard)
         val ledgerEngine = LedgerHealthLocationEngine(auditLog = auditLog)
         val memoryManager = MemoryManager(auditLog = auditLog)
         val proactiveEngine = ProactiveEngine(auditLog = auditLog)
@@ -652,8 +844,33 @@ class JarvisApplication :
 
         // Bind live Android services to real safety-gated engines.
         val focusBlockedSet = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val companionPrefsForListener = getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
         JarvisNotificationListenerService.bind(
             hub = notificationHub,
+            layerEnabled = {
+                layerGate.snapshot().firstOrNull { it.id == LayerId.NOTIFICATIONS }?.state ==
+                    LayerState.ENABLED
+            },
+            isQuietHours = {
+                val start = companionPrefsForListener.getInt("quiet_start_hour", 23)
+                val end = companionPrefsForListener.getInt("quiet_end_hour", 7)
+                val hour = java.time.LocalTime.now().hour
+                if (start == end) false else if (start < end) hour in start until end
+                else hour >= start || hour < end
+            },
+            onReplySent = { rule, rec, success ->
+                auditLog.record(
+                    AuditEntry(
+                        id = "standing-reply-${System.currentTimeMillis()}",
+                        timeEpochMs = System.currentTimeMillis(),
+                        kind = AuditKind.TOOL_ACTION,
+                        source = "service:notification_listener",
+                        summaryCode = "STANDING_REPLY_SENT",
+                        outcome = "OK",
+                    ),
+                )
+                Log.i("JarvisStandingReply", "Standing reply ${if (success) "sent" else "failed"} for ${rule.packageName}/${rec.senderLabel}")
+            },
             onIngested = {
                 auditLog.record(
                     AuditEntry(
@@ -709,6 +926,7 @@ private enum class MicOwnerKind {
     SPIKE_VAD_STT,
     WAKE,
     PHASE1_TALK,
+    VOICE_LOOP,
 }
 
 private class AppMicArbiter {
@@ -747,20 +965,6 @@ private class AppMicArbiter {
         queue.trySend(task)
     }
 
-    fun <T> runInArbiter(block: suspend () -> T): T {
-        if (Thread.currentThread() === arbiterThread) {
-            return runBlocking { block() }
-        }
-        val deferred = CompletableDeferred<T>()
-        queue.trySend {
-            try {
-                deferred.complete(block())
-            } catch (t: Throwable) {
-                deferred.completeExceptionally(t)
-            }
-        }
-        return runBlocking { deferred.await() }
-    }
 }
 
 private class ArbitratedAudioFrameSource(
@@ -786,13 +990,16 @@ private class ArbitratedAudioFrameSource(
                 detail = "permission_denied",
             )
         }
-        return micArbiter.runInArbiter {
+        // Enqueue-only (audit P0): blocking on the arbiter queue from
+        // inside AudioPipeline's stateLock deadlocked against takeover
+        // tasks that need that same lock. Failure arrives via onFailure.
+        micArbiter.enqueue {
             when (micArbiter.ownerKind) {
                 MicOwnerKind.WAKE -> {
                     measurementLog.log("MIC_EXCL", "Stopping Wake Measure service before starting Talk")
                     stopWakeInsideArbiter()
                 }
-                MicOwnerKind.SPIKE_KWS, MicOwnerKind.SPIKE_VAD_STT -> {
+                MicOwnerKind.SPIKE_KWS, MicOwnerKind.SPIKE_VAD_STT, MicOwnerKind.VOICE_LOOP -> {
                     measurementLog.log("MIC_EXCL", "Stopping Speech Spike before starting Talk")
                     stopSpikeInsideArbiter()
                 }
@@ -804,25 +1011,28 @@ private class ArbitratedAudioFrameSource(
                 }
                 MicOwnerKind.NONE -> Unit
             }
-
             val token = micArbiter.nextToken()
             micArbiter.ownerKind = MicOwnerKind.PHASE1_TALK
             micArbiter.ownerToken = token
             activeToken = token
-
             val result = delegate.start(onFrame, onFailure)
-            if (result is AudioStartResult.Failed && micArbiter.ownerToken == token) {
-                micArbiter.ownerKind = MicOwnerKind.NONE
-                micArbiter.ownerToken = 0L
-                activeToken = 0L
+            if (result is AudioStartResult.Failed) {
+                if (micArbiter.ownerToken == token) {
+                    micArbiter.ownerKind = MicOwnerKind.NONE
+                    micArbiter.ownerToken = 0L
+                    activeToken = 0L
+                }
+                onFailure(result.reasonBn)
             }
-            result
         }
+        return AudioStartResult.Started(com.hadi.jarvis.companion.audio.AudioEffectsStatus())
     }
 
     override fun stop() {
-        micArbiter.runInArbiter {
-            delegate.stop()
+        // Stop the delegate immediately; arbiter bookkeeping is queued so a
+        // takeover task calling stop() never waits on itself.
+        delegate.stop()
+        micArbiter.enqueue {
             val token = activeToken
             if (micArbiter.ownerKind == MicOwnerKind.PHASE1_TALK && micArbiter.ownerToken == token) {
                 micArbiter.ownerKind = MicOwnerKind.NONE
@@ -940,9 +1150,14 @@ private class AppSpeechSpikeCoordinator(
                     )
                 }
                 _state.update { it.copy(models = uiEntries, manifestError = null) }
-                // Interrupted downloads resume by themselves on app start.
-                uiEntries.filter { storageManager.partBytes(it.id) > 0L && !it.status.isReady() }
-                    .forEach { downloadModel(it.id) }
+                // Interrupted downloads resume by themselves on app start,
+                // unless the owner explicitly cancelled them (audit P0).
+                val cancelled = appContext
+                    .getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+                    .getStringSet("cancelled_downloads", emptySet()) ?: emptySet()
+                uiEntries.filter {
+                    storageManager.partBytes(it.id) > 0L && !it.status.isReady() && it.id !in cancelled
+                }.forEach { downloadModel(it.id) }
             }
             .onFailure { error ->
                 val message = "Manifest load failed: ${error.message ?: error::class.java.simpleName}"
@@ -954,6 +1169,10 @@ private class AppSpeechSpikeCoordinator(
     override fun downloadModel(id: String) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
         if (transferJobs[id]?.isActive == true) return
+        // A manual Download tap clears any remembered cancellation.
+        val dlPrefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val cancelled = (dlPrefs.getStringSet("cancelled_downloads", emptySet()) ?: emptySet()) - id
+        dlPrefs.edit().putStringSet("cancelled_downloads", cancelled).apply()
 
         transferJobs[id] = scope.launch {
             measurementLog.log("MODEL", "Starting download for ${entry.id}")
@@ -976,7 +1195,7 @@ private class AppSpeechSpikeCoordinator(
 
     override fun downloadCustomModel(targetId: String, url: String, expectedSha256: String?) {
         val trimmedUrl = url.trim()
-        if (!trimmedUrl.startsWith("https://", ignoreCase = true) && !trimmedUrl.startsWith("http://", ignoreCase = true)) {
+        if (!trimmedUrl.startsWith("https://", ignoreCase = true)) {
             measurementLog.log("MODEL", "Rejected custom URL (must start with https://)")
             updateModelStatus(targetId, SpikeModelStatus.Failed("URL must start with https://"))
             return
@@ -987,13 +1206,18 @@ private class AppSpeechSpikeCoordinator(
         transferJobs[targetId] = scope.launch {
             measurementLog.log("MODEL", "Starting custom URL download for ${entry.id}")
             updateModelStatus(targetId, SpikeModelStatus.Downloading(0L, null))
-            val result = storageManager.downloadModel(
+            ModelDownloadService.acquire(appContext)
+            val result = try {
+                storageManager.downloadModel(
                 id = entry.id,
                 url = trimmedUrl,
                 expectedSizeBytes = null,
                 expectedSha256 = expectedSha256?.trim()?.takeIf { it.isNotEmpty() },
-                onPhase = { phase -> updateModelStatus(targetId, phase.toUiStatus()) },
-            )
+                    onPhase = { phase -> updateModelStatus(targetId, phase.toUiStatus()) },
+                )
+            } finally {
+                ModelDownloadService.release(appContext)
+            }
             handleAcquisitionResult(entry, "custom download", result)
         }
     }
@@ -1027,22 +1251,34 @@ private class AppSpeechSpikeCoordinator(
 
     override fun deleteModel(id: String) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
-        transferJobs[id]?.cancel()
-        transferJobs.remove(id)
-        val deleted = storageManager.deleteModel(id)
+        val job = transferJobs.remove(id)
+        job?.cancel()
+        scope.launch {
+            // Wait for the transfer to actually stop before deleting files,
+            // otherwise the writer recreates them (audit P0 race).
+            runCatching { job?.join() }
+            val deleted = storageManager.deleteModel(id)
+            measurementLog.log("MODEL", "Deleted ${entry.id} (removed=$deleted)")
+            updateModelStatus(id, SpikeModelStatus.NotDownloaded)
+            refreshActiveFlags()
+        }
         if (isModelActive(entry)) {
             activeModelPrefs?.edit()?.remove(activeKeyForKind(entry.kind))?.apply()
         }
-        measurementLog.log("MODEL", "Deleted ${entry.id} (removed=$deleted)")
-        updateModelStatus(id, SpikeModelStatus.NotDownloaded)
-        refreshActiveFlags()
     }
 
     override fun cancelModelTask(id: String) {
         transferJobs[id]?.cancel()
         transferJobs.remove(id)
-        measurementLog.log("MODEL", "Cancelled task for $id")
-        loadInitialManifest()
+        // Remember the cancellation so auto-resume does not resurrect it.
+        val dlPrefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        val cancelled = (dlPrefs.getStringSet("cancelled_downloads", emptySet()) ?: emptySet()) + id
+        dlPrefs.edit().putStringSet("cancelled_downloads", cancelled).apply()
+        measurementLog.log("MODEL", "Cancelled task for $id (kept partial file; tap Download to resume)")
+        updateModelStatus(
+            id,
+            SpikeModelStatus.Failed("Cancelled — partial file kept, tap Download to resume"),
+        )
     }
 
     // Final3: Verify really hashes the payload and updates the row state.
@@ -2023,6 +2259,7 @@ private class AppWakeMeasureCoordinator(
     private val orbController: OrbOverlayController,
     private val journeyLog: JourneyLog,
     private val measurementLog: MeasurementLog,
+    private val onProductionWake: () -> Unit = {},
 ) : WakeMeasureHost, WakeServiceCallbacks {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2578,6 +2815,12 @@ private class AppWakeMeasureCoordinator(
     override fun onWakeDetected(rawNanoTime: Long, score: Float?) {
         // Sample device state and persist initial detection IMMEDIATELY on callback thread so
         // a concurrent stop before mainHandler.post executes never drops the detection.
+        if (activeSessionId == null) {
+            // Production wake (audit P0): no measurement session means the
+            // owner actually called Jarvis — start a conversation.
+            onProductionWake()
+            return
+        }
         val dispatch: PendingDetectionDispatch = synchronized(stateLock) {
             val sid = activeSessionId ?: return
             if (!isListening && !isStarting) return
@@ -3036,6 +3279,226 @@ private class AppWakeMeasureCoordinator(
     }
 }
 
+
+/**
+ * Production voice loop (audit P0 #1/#2): Talk or wake word -> Sherpa
+ * VAD+STT -> conversation bus -> Piper TTS, publishing SpeechStarted /
+ * SpeechFinished so the controller's Speaking state is real, and feeding
+ * live mic/TTS level to the orb. Missing models produce an honest Bangla
+ * caption, never a fake "listening".
+ */
+private class AppVoiceLoopCoordinator(
+    private val appContext: Context,
+    private val scope: CoroutineScope,
+    private val eventBus: JarvisEventBus,
+    private val micArbiter: AppMicArbiter,
+    private val storageManager: ModelStorageManager,
+    private val speechEngine: SpeechSpikeEngine,
+    private val listeningController: WakeListeningController,
+    private val stopSpikeMic: suspend () -> Unit,
+    private val orbController: OrbOverlayController,
+) {
+    @Volatile private var listeningTurnId: String? = null
+    @Volatile private var speakingTurnId: String? = null
+    @Volatile private var lastSpokenKey: String? = null
+    @Volatile private var finalDelivered: Boolean = false
+
+    fun activeTurnId(): String? = listeningTurnId ?: speakingTurnId
+
+    fun attachToBus() {
+        eventBus.subscribe { event, turnId ->
+            when (event) {
+                is JarvisEvent.TalkTriggered -> startListening(turnId ?: newTurnId())
+                is JarvisEvent.DirectReplyReady -> speak(event.textBn, turnId)
+                is JarvisEvent.ClarificationRequested -> speak(event.questionBn, turnId)
+                is JarvisEvent.ToolFinished -> {
+                    val text = event.proofBn.ifBlank { event.failureCaptionBn ?: "" }
+                    if (text.isNotBlank()) speak(text, turnId)
+                }
+                is JarvisEvent.StopTriggered -> stopAll()
+                is JarvisEvent.TurnCancelled -> {
+                    if (turnId == listeningTurnId) stopListening()
+                    if (turnId == speakingTurnId) stopSpeaking()
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /** Wake word heard outside a measurement session: start a conversation. */
+    fun onWakeDetected() {
+        if (listeningTurnId != null || speakingTurnId != null) return
+        val turnId = newTurnId()
+        eventBus.publish(JarvisEvent.TalkTriggered, turnId = turnId)
+    }
+
+    private fun newTurnId(): String = "voice-${SystemClock.elapsedRealtime()}"
+
+    private fun modelReady(id: String): Boolean =
+        storageManager.inspectState(id) != PersistedModelState.NotDownloaded
+
+    private fun startListening(turnId: String) {
+        if (listeningTurnId == turnId) return
+        stopSpeaking()
+        if (!modelReady("vad-silero") || !modelReady("stt-bn-zipformer")) {
+            eventBus.publish(
+                JarvisEvent.AudioFailed(
+                    "শোনার মডেল (VAD + Bangla STT) ডাউনলোড হয়নি। Models পাতা থেকে " +
+                        "Silero VAD ও Bangla STT ডাউনলোড করুন, তারপর আবার Talk চাপুন।",
+                ),
+                turnId = turnId,
+            )
+            return
+        }
+        listeningTurnId = turnId
+        finalDelivered = false
+        micArbiter.enqueue {
+            runCatching { WakeListeningService.stop(appContext) }
+            runCatching {
+                (listeningController as? AppWakeListeningController)
+                    ?.stopForExternalTakeoverInsideArbiter("Voice loop Talk")
+            }
+            runCatching { stopSpikeMic() }
+            micArbiter.ownerKind = MicOwnerKind.VOICE_LOOP
+            runCatching {
+                speechEngine.startVadStt(
+                    vadDir = storageManager.entryDir("vad-silero"),
+                    sttDir = storageManager.entryDir("stt-bn-zipformer"),
+                    minSilenceDurationSec = 0.8f,
+                ) { event -> onVadSttEvent(turnId, event) }
+            }.onFailure { error ->
+                if (listeningTurnId == turnId) {
+                    listeningTurnId = null
+                    eventBus.publish(
+                        JarvisEvent.AudioFailed(
+                            "মাইক চালু করা যায়নি: ${error.message ?: error::class.java.simpleName}",
+                        ),
+                        turnId = turnId,
+                    )
+                    restartWakeIfEnabled()
+                }
+            }
+        }
+    }
+
+    private fun onVadSttEvent(turnId: String, event: VadSttEngineEvent) {
+        if (listeningTurnId != turnId) return
+        when (event) {
+            is VadSttEngineEvent.PartialTranscript -> {
+                if (event.text.isNotBlank()) {
+                    eventBus.publish(JarvisEvent.PartialTranscript(event.text), turnId = turnId)
+                }
+            }
+            is VadSttEngineEvent.FinalTranscript -> {
+                val text = event.text.trim()
+                if (text.isBlank()) return
+                finalDelivered = true
+                listeningTurnId = null
+                micArbiter.enqueue {
+                    runCatching { speechEngine.stopVadStt() }
+                    if (micArbiter.ownerKind == MicOwnerKind.VOICE_LOOP) {
+                        micArbiter.ownerKind = MicOwnerKind.NONE
+                    }
+                }
+                eventBus.publish(JarvisEvent.TranscriptReady(text), turnId = turnId)
+            }
+            is VadSttEngineEvent.Failed -> {
+                listeningTurnId = null
+                eventBus.publish(JarvisEvent.AudioFailed(event.reason), turnId = turnId)
+                restartWakeIfEnabled()
+            }
+            is VadSttEngineEvent.Stopped -> {
+                if (!finalDelivered && listeningTurnId == turnId) {
+                    listeningTurnId = null
+                    eventBus.publish(
+                        JarvisEvent.AudioFailed("কিছু শোনা যায়নি। আবার Talk চেপে বলুন।"),
+                        turnId = turnId,
+                    )
+                    restartWakeIfEnabled()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun speak(text: String, turnId: String?) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val key = "${turnId ?: ""}|$clean"
+        if (lastSpokenKey == key) return
+        lastSpokenKey = key
+        if (!modelReady("tts-bn-piper") || !modelReady("tts-espeak-data")) {
+            // Caption-only, honestly: end Speaking so the turn completes.
+            eventBus.publish(JarvisEvent.SpeechFinished, turnId = turnId)
+            restartWakeIfEnabled()
+            return
+        }
+        speakingTurnId = turnId
+        eventBus.publish(JarvisEvent.SpeechStarted(clean), turnId = turnId)
+        val sentences = clean.split(Regex("(?<=[।.!?])\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
+        scope.launch(Dispatchers.Default) {
+            for (sentence in sentences) {
+                if (speakingTurnId != turnId) break
+                val done = CompletableDeferred<Boolean>()
+                runCatching {
+                    speechEngine.speakTts(
+                        ttsDir = storageManager.entryDir("tts-bn-piper"),
+                        espeakDataDir = storageManager.entryDir("tts-espeak-data"),
+                        text = sentence,
+                    ) { event ->
+                        when (event) {
+                            is TtsEngineEvent.Completed -> done.complete(true)
+                            is TtsEngineEvent.Stopped -> done.complete(false)
+                            is TtsEngineEvent.Failed -> done.complete(false)
+                            else -> Unit
+                        }
+                    }
+                }.onFailure { done.complete(false) }
+                if (!done.await()) break
+            }
+            if (speakingTurnId == turnId) {
+                speakingTurnId = null
+                orbController.setLiveVoiceLevel(0f)
+                eventBus.publish(JarvisEvent.SpeechFinished, turnId = turnId)
+                restartWakeIfEnabled()
+            }
+        }
+    }
+
+    private fun stopListening() {
+        listeningTurnId = null
+        micArbiter.enqueue {
+            runCatching { speechEngine.stopVadStt() }
+            if (micArbiter.ownerKind == MicOwnerKind.VOICE_LOOP) {
+                micArbiter.ownerKind = MicOwnerKind.NONE
+            }
+        }
+    }
+
+    private fun stopSpeaking() {
+        if (speakingTurnId == null) return
+        speakingTurnId = null
+        scope.launch(Dispatchers.Default) { runCatching { speechEngine.stopTts() } }
+        orbController.setLiveVoiceLevel(0f)
+    }
+
+    private fun stopAll() {
+        stopListening()
+        stopSpeaking()
+        restartWakeIfEnabled()
+    }
+
+    private fun restartWakeIfEnabled() {
+        if (listeningTurnId != null || speakingTurnId != null) return
+        val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("wake_listening_enabled", false)) return
+        if (prefs.getBoolean("ptt_only", false)) return
+        runCatching {
+            WakeListeningService.start(appContext, prefs.getFloat("kws_threshold", 0.45f))
+        }
+    }
+}
+
 private class AppPhase1Host(
     scope: CoroutineScope,
     private val eventBus: JarvisEventBus,
@@ -3098,9 +3561,9 @@ private class AppPhase1Host(
                 _caption.value = event.textBn
             }
             is JarvisEvent.VoiceLevelChanged -> {
-                if (audioRunning.value || event.level == 0f) {
-                    _voiceLevel.value = event.level.coerceIn(0f, 1f)
-                }
+                // Voice loop (Sherpa mic/TTS) feeds level too, not only the
+                // AudioPipeline capture path.
+                _voiceLevel.value = event.level.coerceIn(0f, 1f)
             }
             is JarvisEvent.ToolProposed -> {
                 val p = event.proposal
@@ -3369,13 +3832,22 @@ private class AppBrainModelsHost(
         scope.launch {
             manager.modelStates.collect { refreshUi() }
         }
-        // Interrupted brain downloads resume by themselves on app start.
-        entries.filter { manager.partBytes(it.id) > 0L }
+        // Interrupted brain downloads resume by themselves on app start,
+        // unless explicitly cancelled (audit P0).
+        val cancelled = appContext
+            .getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+            .getStringSet("cancelled_downloads", emptySet()) ?: emptySet()
+        entries.filter { manager.partBytes(it.id) > 0L && it.id !in cancelled }
             .forEach { downloadBrainModel(it.id) }
     }
 
     override fun downloadBrainModel(id: String) {
         if (taskJobs[id]?.isActive == true) return
+        val dlPrefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        dlPrefs.edit().putStringSet(
+            "cancelled_downloads",
+            (dlPrefs.getStringSet("cancelled_downloads", emptySet()) ?: emptySet()) - id,
+        ).apply()
         taskJobs[id] = scope.launch(Dispatchers.IO) {
             ModelDownloadService.acquire(appContext)
             try {
@@ -3396,7 +3868,10 @@ private class AppBrainModelsHost(
     }
 
     override fun deleteBrainModel(id: String) {
+        val job = taskJobs.remove(id)
+        job?.cancel()
         scope.launch(Dispatchers.IO) {
+            runCatching { job?.join() }
             manager.deleteModel(id, confirmed = true)
         }
     }
@@ -3478,6 +3953,11 @@ private class AppBrainModelsHost(
 
     override fun cancelBrainModelTask(id: String) {
         taskJobs[id]?.cancel()
+        val dlPrefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+        dlPrefs.edit().putStringSet(
+            "cancelled_downloads",
+            (dlPrefs.getStringSet("cancelled_downloads", emptySet()) ?: emptySet()) + id,
+        ).apply()
         testingIds.value = testingIds.value - id
         activatingIds.value = activatingIds.value - id
         refreshUi()
@@ -3675,6 +4155,52 @@ private class AppOfflineBrainDiagnosticHost(
         scope.launch { localLlmEngine.metrics.collect { refresh() } }
         scope.launch { slmRouter.recentDecisions.collect { refresh() } }
         scope.launch { onlineDriver.metrics.collect { refresh() } }
+    }
+
+    private fun persistStandingRules() {
+        val encoded = notificationHub.listRules().joinToString("\n") { r ->
+            listOf(r.id, r.packageName, r.senderAllowlist.joinToString(","), r.replyTemplateBn)
+                .joinToString("\t")
+        }
+        prefs.edit().putString("standing_rules_v1", encoded).apply()
+    }
+
+    private fun persistMemory() {
+        val encoded = memoryManager.listMemory().joinToString("\n") { item ->
+            listOf(item.id, item.key, item.value).joinToString("\t")
+        }
+        prefs.edit().putString("memory_items_v1", encoded).apply()
+    }
+
+    private fun persistQaza() {
+        val editor = prefs.edit()
+        prayerManager.qazaSnapshot().forEach { (name, count) ->
+            editor.putInt("qaza_${name.name}", count)
+        }
+        editor.apply()
+    }
+
+    private fun persistEmergency() {
+        prefs.edit()
+            .putString("emergency_backup_number", emergencyEngine.backupContactOrNull()?.fullNumber)
+            .putBoolean("emergency_test_passed", emergencyEngine.testPassedFlag())
+            .putBoolean("emergency_person_informed", emergencyEngine.personInformedFlag())
+            .putBoolean("emergency_armed", emergencyEngine.isRealContactArmed())
+            .apply()
+    }
+
+    private fun persistScreen() {
+        prefs.edit()
+            .putStringSet("screen_allowed_packages", screenGuard.allowedList())
+            .putBoolean("screen_emergency_stopped", screenGuard.emergencyStopped)
+            .apply()
+    }
+
+    private fun persistFocus() {
+        prefs.edit()
+            .putStringSet("focus_blocked_packages", focusBlockedSet.toSet())
+            .putString("focus_history_v1", focusHistory.take(20).joinToString("\n"))
+            .apply()
     }
 
     override fun refresh() {
@@ -4482,7 +5008,7 @@ private class AppJarvisHubHost(
             }
             // Console history
             consoleHistory.clear()
-            db.listConsoleMessages(60).forEach { msg ->
+            db.listConsoleMessages(60).reversed().forEach { msg ->
                 val sender = runCatching { ConsoleSender.valueOf(msg.sender) }.getOrDefault(ConsoleSender.JARVIS)
                 val badge = msg.routerBadge?.let { runCatching { RouterBadge.valueOf(it) }.getOrNull() }
                 consoleHistory.add(
@@ -4499,6 +5025,93 @@ private class AppJarvisHubHost(
                     ),
                 )
             }
+            // --- Persistence restore (audit P0): state that used to vanish
+            // on process death.
+            notificationHub.setAllowedPackages(
+                prefs.getStringSet("notif_allowed_packages", emptySet()) ?: emptySet(),
+            )
+            prefs.getString("standing_rules_v1", null)?.lineSequence()
+                ?.filter { it.isNotBlank() }?.forEach { line ->
+                    val parts = line.split("\t")
+                    if (parts.size >= 4) {
+                        notificationHub.addOrUpdateRule(
+                            StandingReplyRule(
+                                id = parts[0],
+                                packageName = parts[1],
+                                senderAllowlist = parts[2].split(",")
+                                    .map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
+                                replyTemplateBn = parts.drop(3).joinToString("\t"),
+                                maxPerHour = 3,
+                                enabled = true,
+                            ),
+                        )
+                    }
+                }
+            screenGuard.restoreAllowed(
+                prefs.getStringSet("screen_allowed_packages", emptySet()) ?: emptySet(),
+                prefs.getBoolean("screen_emergency_stopped", false),
+            )
+            memoryManager.restoreMemory(
+                (prefs.getString("memory_items_v1", null)?.lineSequence()
+                    ?.filter { it.isNotBlank() }?.mapNotNull { line ->
+                        val parts = line.split("\t")
+                        if (parts.size >= 3) {
+                            com.hadi.jarvis.companion.context.LongTermMemoryItem(
+                                id = parts[0],
+                                key = parts[1],
+                                value = parts.drop(2).joinToString("\t"),
+                                createdEpochMs = System.currentTimeMillis(),
+                                expiresEpochMs = null,
+                            )
+                        } else {
+                            null
+                        }
+                    }?.toList()) ?: emptyList(),
+            )
+            prayerManager.restoreQaza(
+                PrayerName.entries.associateWith { prefs.getInt("qaza_${it.name}", 0) },
+            )
+            prefs.getString("routines_v1", null)?.lineSequence()
+                ?.filter { it.isNotBlank() }?.forEach { line ->
+                    val parts = line.split("\t")
+                    if (parts.size >= 2) {
+                        prayerManager.registerRoutine(
+                            RoutineRule(
+                                id = parts[0],
+                                name = parts[1],
+                                triggerLabel = "Manual / Scheduled",
+                                steps = listOf("reminder" to FenceLevel.SAFE),
+                            ),
+                        )
+                    }
+                }
+            focusBlockedSet.addAll(prefs.getStringSet("focus_blocked_packages", emptySet()) ?: emptySet())
+            focusHistory.addAll(
+                prefs.getString("focus_history_v1", null)?.lines()?.filter { it.isNotBlank() }
+                    ?: emptyList(),
+            )
+            val backupNumber = prefs.getString("emergency_backup_number", null)
+            emergencyEngine.restoreContact(
+                contact = backupNumber?.let {
+                    BackupContact(id = "primary_backup", label = "Backup", fullNumber = it)
+                },
+                testPassed = prefs.getBoolean("emergency_test_passed", false),
+                personInformed = prefs.getBoolean("emergency_person_informed", false),
+                armed = prefs.getBoolean("emergency_armed", false),
+            )
+            ledgerEngine.restoreEntries(
+                db.listRecords("ledger").map { rec ->
+                    LedgerItem(
+                        id = rec.id,
+                        category = runCatching { LedgerCategory.valueOf(rec.body) }
+                            .getOrDefault(LedgerCategory.EXPENSE),
+                        summary = rec.title,
+                        amountBdt = rec.amount,
+                        createdEpochMs = rec.createdEpochMs,
+                        confirmed = rec.done,
+                    )
+                },
+            )
             // Ensure prayer alarms reflect current persisted config
             if (layerGate.state(LayerId.PRAYER).enabled) {
                 com.hadi.jarvis.companion.prayer.AlarmScheduler.savePrayerConfig(
@@ -4523,9 +5136,9 @@ private class AppJarvisHubHost(
         val nowTime = LocalTime.now()
         val dayPrayers = PrayerTimeCalculator.calculateDay(
             date = nowDate,
-            latitude = 23.8103,
-            longitude = 90.4125,
-            timezoneOffsetHours = 6.0,
+            latitude = prefs.getFloat("prayer_lat", 23.8103f).toDouble(),
+            longitude = prefs.getFloat("prayer_lon", 90.4125f).toDouble(),
+            timezoneOffsetHours = prefs.getFloat("prayer_tz", 6.0f).toDouble(),
         )
         val (nextPrayerName, rawNextTime) = PrayerTimeCalculator.nextPrayer(dayPrayers, nowTime)
         val nextOffset = prayerOffsets[nextPrayerName.name] ?: 0
@@ -4575,10 +5188,11 @@ private class AppJarvisHubHost(
 
         val onlineUi = onlineBrainHost.uiState.value
         val activeBrain = if (onlineUi.masterEnabled && onlineUi.providers.any { it.hasKey }) {
-            "Local + Failover"
+            "Online failover on · local model in Models"
         } else {
-            "Local L0 Ready"
+            "L0 rules only — load a model in Models"
         }
+        val wakeRunning = WakeListeningService.isRunning
 
         val wizardSteps = permissionWizardHost.steps.value
         val missingPerms = wizardSteps.count { !it.isGranted && it.statusLabel != "NOT NEEDED" }
@@ -4686,7 +5300,11 @@ private class AppJarvisHubHost(
             FeatureId.EMERGENCY to if (emergencyEngine.isRealContactArmed()) "Armed" else "Disarmed",
             FeatureId.DOCTOR to "${freeMb / 1024} GB free · $pssMb MB RAM",
             FeatureId.PAPER to "OCR not installed",
-            FeatureId.VOICE to if (wakeEnabled) "Wake active" else "Tap to talk",
+            FeatureId.VOICE to when {
+                wakeEnabled && wakeRunning -> "Wake listening"
+                wakeEnabled -> "Wake on · not running (mic/model?)"
+                else -> "Tap to talk"
+            },
             FeatureId.BRAINS to activeBrain,
         )
 
@@ -4707,7 +5325,11 @@ private class AppJarvisHubHost(
                 batteryPct = batteryPct,
                 batteryTempC = batteryTempC,
                 activeBrainLabel = activeBrain,
-                wakeStatusLabel = if (wakeEnabled) "Wake on" else "Wake off",
+                wakeStatusLabel = when {
+                    wakeEnabled && wakeRunning -> "Wake listening"
+                    wakeEnabled -> "Wake on · not running"
+                    else -> "Wake off"
+                },
                 wakeEnabled = wakeEnabled,
                 overlayActive = overlayActive,
                 pendingRemindersCount = reminders.size,
@@ -4834,7 +5456,7 @@ private class AppJarvisHubHost(
                     val status = if (p.hasKey) "Key saved (${p.last4 ?: "••••"})" else "No key"
                     "${p.displayName} · $status · ${p.selectedModelId}"
                 },
-                museOversightStatus = "${museContract.sourceTier().name} · oversight/report/fenced command only",
+                museOversightStatus = "Not paired — Muse oversight sync is not connected yet",
                 museAuditEntries = auditRecent,
             ),
             settings = SettingsStateUi(
@@ -4861,6 +5483,28 @@ private class AppJarvisHubHost(
             FeatureId.FOCUS -> if (enabled) startFocus("Deep Focus", 25) else stopFocus()
             FeatureId.VOICE -> setWakeEnabled(enabled)
             FeatureId.EMERGENCY -> setAntiTheftArmed(enabled)
+            FeatureId.PRAYER -> {
+                layerGate.setEnabled(LayerId.PRAYER, enabled)
+                com.hadi.jarvis.companion.prayer.AlarmScheduler.savePrayerConfig(
+                    context = appContext,
+                    enabled = enabled,
+                    locationLabel = prefs.getString("prayer_location_label", "Dhaka, BD") ?: "Dhaka, BD",
+                    cityId = prefs.getString("prayer_city_id", "dhaka") ?: "dhaka",
+                    latitude = prefs.getFloat("prayer_lat", 23.8103f).toDouble(),
+                    longitude = prefs.getFloat("prayer_lon", 90.4125f).toDouble(),
+                    timezoneOffsetHours = prefs.getFloat("prayer_tz", 6.0f).toDouble(),
+                    method = com.hadi.jarvis.companion.prayer.CalculationMethod.KARACHI,
+                    asrJuristic = com.hadi.jarvis.companion.prayer.AsrJuristic.HANAFI,
+                    offsets = PrayerName.entries.associateWith { prayerOffsets[it.name] ?: 0 },
+                )
+                val sched = com.hadi.jarvis.companion.prayer.AlarmScheduler
+                    .scheduleDailyPrayers(appContext)
+                toastMessage = if (enabled) {
+                    "Prayer alarms on · ${sched.lastScheduledSummary}"
+                } else {
+                    "Prayer alarms off"
+                }
+            }
             else -> {
                 id.layerId?.let { layerGate.setEnabled(it, enabled) }
                 toastMessage = if (enabled) "${id.name} enabled" else "${id.name} paused"
@@ -5047,6 +5691,7 @@ private class AppJarvisHubHost(
     override fun incrementQaza(prayerName: String) {
         val target = runCatching { PrayerName.valueOf(prayerName.uppercase(Locale.US)) }.getOrNull() ?: return
         prayerManager.logQaza(target, 1)
+        persistQaza()
         toastMessage = "Logged qaza for $prayerName"
         refresh()
     }
@@ -5062,6 +5707,10 @@ private class AppJarvisHubHost(
                 steps = listOf("reminder" to FenceLevel.SAFE),
             ),
         )
+        if (ok) {
+            val encoded = prayerManager.listRoutines().joinToString("\n") { "${it.id}\t${it.name}" }
+            prefs.edit().putString("routines_v1", encoded).apply()
+        }
         toastMessage = if (ok) "Safe routine added" else "Routine rejected by safety fence"
         refresh()
     }
@@ -5073,6 +5722,7 @@ private class AppJarvisHubHost(
         val endMs = System.currentTimeMillis() + safeMin * 60_000L
         val alarmScheduled = com.hadi.jarvis.companion.prayer.AlarmScheduler.scheduleFocusEndAlarm(appContext, label, endMs)
         focusHistory.add(0, "$label · ${safeMin}m started at ${LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))}")
+        persistFocus()
         lastActionSummary = "Focus started ($safeMin min)"
         toastMessage = if (alarmScheduled) "Focus active ($safeMin min · alarm set)" else "Focus active ($safeMin min · alarm unavailable)"
         refresh()
@@ -5090,12 +5740,14 @@ private class AppJarvisHubHost(
         val clean = pkg.trim()
         if (clean.isEmpty()) return
         focusBlockedSet.add(clean)
+        persistFocus()
         toastMessage = "Added $clean to focus block list"
         refresh()
     }
 
     override fun removeFocusBlockedApp(pkg: String) {
         focusBlockedSet.remove(pkg)
+        persistFocus()
         refresh()
     }
 
@@ -5104,7 +5756,8 @@ private class AppJarvisHubHost(
         if (clean.isEmpty()) return
         val id = "rem-${System.nanoTime()}"
         val nowMs = System.currentTimeMillis()
-        val dueMs = nowMs + 60 * 60_000L
+pass  # reminder meta fixed separately
+                    if (alarmScheduled) " · alarm set" else "", 
         runCatching {
             db.upsertRecord(
                 "reminder",
@@ -5127,7 +5780,7 @@ private class AppJarvisHubHost(
                 id = id,
                 kind = "Reminder",
                 text = clean,
-                meta = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US)) +
+                meta = java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(dueMs)) +
                     if (alarmScheduled) " · alarm set" else "",
             ),
         )
@@ -5183,7 +5836,17 @@ private class AppJarvisHubHost(
     }
 
     override fun runOrganizerScan() {
-        toastMessage = "App-scoped storage checked. No unauthorized folders scanned."
+        val root = appContext.filesDir
+        var fileCount = 0
+        var totalBytes = 0L
+        root.walkTopDown().maxDepth(4).forEach { f ->
+            if (f.isFile) {
+                fileCount++
+                totalBytes += f.length()
+            }
+        }
+        val binCount = organizerEngine.listRecycleBin().size
+        toastMessage = "App storage: $fileCount files · ${totalBytes / (1024 * 1024)} MB · recycle bin $binCount items"
         refresh()
     }
 
@@ -5191,35 +5854,58 @@ private class AppJarvisHubHost(
         val clean = pkg.trim()
         if (clean.isEmpty()) return
         notificationHub.setAllowedPackages(notificationHub.getAllowedPackages() + clean)
+        prefs.edit().putStringSet("notif_allowed_packages", notificationHub.getAllowedPackages()).apply()
         toastMessage = "Allowed $clean notifications"
         refresh()
     }
 
     override fun removeAllowedNotificationApp(pkg: String) {
         notificationHub.setAllowedPackages(notificationHub.getAllowedPackages() - pkg)
+        prefs.edit().putStringSet("notif_allowed_packages", notificationHub.getAllowedPackages()).apply()
         refresh()
     }
 
     override fun addStandingRule(label: String, template: String) {
-        val cleanPkg = label.trim().ifEmpty { "com.example.messaging" }
+        // label encodes "package|sender1,sender2" (sender part optional in
+        // the UI field, required for the rule to ever fire).
+        val parts = label.split("|", limit = 2)
+        val cleanPkg = parts[0].trim()
+        val senders = parts.getOrNull(1)?.split(",")
+            ?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
         val cleanTpl = template.trim()
+        if (cleanPkg.isEmpty() || !cleanPkg.contains(".")) {
+            toastMessage = "Enter the app package (e.g. com.whatsapp) — rule not saved"
+            refresh()
+            return
+        }
         if (cleanTpl.isEmpty()) return
         notificationHub.addOrUpdateRule(
             StandingReplyRule(
                 id = "sr-${System.currentTimeMillis()}",
                 packageName = cleanPkg,
-                senderAllowlist = emptySet(),
+                senderAllowlist = senders,
                 replyTemplateBn = cleanTpl,
                 maxPerHour = 3,
                 enabled = true,
             ),
         )
-        toastMessage = "Standing reply rule saved (allowlist starts empty)"
+        notificationHub.setAllowedPackages(notificationHub.getAllowedPackages() + cleanPkg)
+        prefs.edit().putStringSet(
+            "notif_allowed_packages",
+            notificationHub.getAllowedPackages(),
+        ).apply()
+        persistStandingRules()
+        toastMessage = if (senders.isEmpty()) {
+            "Rule saved, but add allowed sender names or it will never reply"
+        } else {
+            "Standing reply rule saved for ${senders.size} sender(s)"
+        }
         refresh()
     }
 
     override fun deleteStandingRule(id: String) {
         notificationHub.revokeRule(id)
+        persistStandingRules()
         refresh()
     }
 
@@ -5227,6 +5913,7 @@ private class AppJarvisHubHost(
         val clean = pkg.trim()
         if (clean.isEmpty()) return
         val ok = screenGuard.setPackageAllowed(clean, true)
+        if (ok) persistScreen()
         toastMessage = if (ok) "Allowed $clean for guarded routines" else "Blocked by safety fence (financial/system app)"
         refresh()
     }
@@ -5272,6 +5959,7 @@ private class AppJarvisHubHost(
 
     override fun triggerScreenEmergencyStop() {
         screenGuard.triggerEmergencyStop("owner_ui_stop")
+        persistScreen()
         lastActionSummary = "Screen control stopped"
         toastMessage = "Emergency stop engaged"
         refresh()
@@ -5279,6 +5967,7 @@ private class AppJarvisHubHost(
 
     override fun resetScreenEmergencyStop() {
         screenGuard.startTask()
+        persistScreen()
         toastMessage = "Emergency stop reset"
         refresh()
     }
@@ -5338,6 +6027,21 @@ private class AppJarvisHubHost(
             ),
         )
         ledgerEngine.confirmPromise(id, true)
+        runCatching {
+            db.upsertRecord(
+                "ledger",
+                com.hadi.jarvis.companion.vault.PersistedRecord(
+                    id = id,
+                    title = clean,
+                    body = LedgerCategory.PROMISE.name,
+                    meta = "",
+                    amount = null,
+                    dueEpochMs = null,
+                    done = true,
+                    createdEpochMs = System.currentTimeMillis(),
+                ),
+            )
+        }
         toastMessage = "Promise confirmed"
         refresh()
     }
@@ -5350,6 +6054,7 @@ private class AppJarvisHubHost(
 
     override fun deleteAllLedgerConfirmed() {
         val n = ledgerEngine.deleteAllLedger(confirmedTap = true)
+        db.listRecords("ledger").forEach { runCatching { db.deleteRecord(it.id) } }
         ledgerEntries.clear()
         toastMessage = "Deleted $n ledger records"
         refresh()
@@ -5387,12 +6092,14 @@ private class AppJarvisHubHost(
             key = "Note",
             value = clean,
         )
+        if (ok) persistMemory()
         toastMessage = if (ok) "Saved to local memory" else "Refused (OTP/secret detected)"
         refresh()
     }
 
     override fun deleteMemoryItem(text: String) {
         memoryManager.forget(text.substringAfter(": ").ifBlank { text })
+        persistMemory()
         toastMessage = "Memory item removed"
         refresh()
     }
@@ -5411,13 +6118,19 @@ private class AppJarvisHubHost(
                 fullNumber = clean,
             ),
         )
-        toastMessage = "Backup contact saved (masked)"
+        persistEmergency()
+        toastMessage = "Backup contact saved (masked). Test send + inform the person before arming."
         refresh()
     }
 
     override fun setAntiTheftArmed(armed: Boolean) {
         emergencyEngine.setTheftDetectionArmed(armed)
-        toastMessage = if (armed) "Anti-theft guard armed" else "Anti-theft guard disarmed"
+        persistEmergency()
+        toastMessage = when {
+            armed && emergencyEngine.isRealContactArmed() -> "Anti-theft guard armed"
+            armed -> "Cannot arm yet: save backup contact, pass a test send, and confirm the person is informed"
+            else -> "Anti-theft guard disarmed"
+        }
         refresh()
     }
 
@@ -5480,28 +6193,44 @@ private class AppJarvisHubHost(
     }
 
     override fun setWakeEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("wake_listening_enabled", enabled).apply()
-        val intent = Intent(appContext, WakeListeningService::class.java)
         if (enabled) {
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    appContext.startForegroundService(intent)
-                } else {
-                    appContext.startService(intent)
-                }
-                toastMessage = "Wake listening service requested"
-            }.onFailure {
+            val micOk = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!micOk) {
                 toastMessage = "Grant Microphone permission before enabling wake"
+                refresh()
+                return
+            }
+            if (prefs.getBoolean("ptt_only", false)) {
+                toastMessage = "Push-to-talk only is on — turn it off to use wake word"
+                refresh()
+                return
+            }
+            prefs.edit().putBoolean("wake_listening_enabled", true).apply()
+            runCatching {
+                WakeListeningService.start(appContext, prefs.getFloat("kws_threshold", 0.45f))
+                toastMessage = "Wake listening starting (needs verified KWS model)"
+            }.onFailure {
+                prefs.edit().putBoolean("wake_listening_enabled", false).apply()
+                toastMessage = "Wake service could not start: ${it.message}"
             }
         } else {
-            runCatching { appContext.stopService(intent) }
+            prefs.edit().putBoolean("wake_listening_enabled", false).apply()
+            runCatching { WakeListeningService.stop(appContext) }
             toastMessage = "Wake listening stopped"
         }
         refresh()
     }
 
     override fun setKwsThreshold(value: Float) {
-        prefs.edit().putFloat("kws_threshold", value.coerceIn(0.15f, 0.9f)).apply()
+        val clean = value.coerceIn(0.15f, 0.9f)
+        prefs.edit().putFloat("kws_threshold", clean).apply()
+        if (prefs.getBoolean("wake_listening_enabled", false)) {
+            runCatching { WakeListeningService.start(appContext, clean) }
+            toastMessage = "Wake threshold $clean — applies on next wake start"
+        }
         refresh()
     }
 
@@ -5512,11 +6241,17 @@ private class AppJarvisHubHost(
 
     override fun setTtsPitch(value: Float) {
         prefs.edit().putFloat("tts_pitch", value.coerceIn(0.6f, 1.4f)).apply()
+        toastMessage = "Pitch saved — Piper voice has no pitch control, so it is not applied"
         refresh()
     }
 
     override fun setPushToTalkOnly(enabled: Boolean) {
         prefs.edit().putBoolean("ptt_only", enabled).apply()
+        if (enabled) {
+            prefs.edit().putBoolean("wake_listening_enabled", false).apply()
+            runCatching { WakeListeningService.stop(appContext) }
+            toastMessage = "Push-to-talk only — wake word off"
+        }
         refresh()
     }
 
@@ -5554,11 +6289,28 @@ private class AppJarvisHubHost(
             return
         }
         val jsonSnapshot = runCatching { db.exportSnapshotJson() }.getOrDefault("{}")
+        runCatching {
+            vaultStore.put(
+                com.hadi.jarvis.companion.vault.VaultRecord(
+                    id = "db-snapshot",
+                    namespace = "backup",
+                    createdEpochMs = System.currentTimeMillis(),
+                    expiresEpochMs = null,
+                    payloadJson = jsonSnapshot,
+                ),
+            )
+        }
         val exported = vaultStore.exportEncrypted(passphrase.toCharArray())
         val stamp = LocalDate.now().toString()
         val msg = if (exported != null) {
-            val bytes = jsonSnapshot.toByteArray(Charsets.UTF_8).size
-            "Backup verified on $stamp (SQLite $bytes B · Vault ${exported.length} B)"
+            val dir = java.io.File(appContext.filesDir, "backups").apply { mkdirs() }
+            val file = java.io.File(dir, "jarvis-backup-$stamp.json.enc")
+            val wrote = runCatching { file.writeText(exported); true }.getOrDefault(false)
+            if (wrote && file.length() > 0) {
+                "Backup saved on $stamp: ${file.absolutePath} (${file.length()} B, encrypted)"
+            } else {
+                "Backup could not be written to storage"
+            }
         } else {
             "Backup export returned empty"
         }
@@ -5574,13 +6326,56 @@ private class AppJarvisHubHost(
         consoleHistory.clear()
         focusHistory.clear()
         savedSkills.clear()
-        com.hadi.jarvis.companion.prayer.AlarmScheduler.cancelFocusEndAlarm(appContext)
+        recentNotifications.clear()
+        prayerOffsets.clear()
+        com.hadi.jarvis.companion.prayer.AlarmScheduler.cancelAllAlarms(appContext)
+        runCatching { WakeListeningService.stop(appContext) }
         runCatching { db.wipeAllConfirmed() }
         ledgerEngine.deleteAllLedger(confirmedTap = true)
         ledgerEngine.deleteAllLocation(confirmedTap = true)
         auditLog.deleteAll(confirmedTap = true)
-        toastMessage = "All local user data deleted"
+        notificationHub.clearAll()
+        screenGuard.clearAll()
+        memoryManager.clearAll()
+        prayerManager.clearAll()
+        emergencyEngine.clearAll()
+        focusBlockedSet.clear()
+        // Settings, rules, memory, emergency contact and layer switches go.
+        // Downloaded models and online API keys are kept (delete those in
+        // Models / Online Brain) — the toast says so honestly.
+        prefs.edit().clear().apply()
+        appContext.getSharedPreferences("jarvis_mp3_layers", Context.MODE_PRIVATE)
+            .edit().clear().apply()
+        appContext.getSharedPreferences("jarvis_mp3_vault", Context.MODE_PRIVATE)
+            .edit().clear().apply()
+        toastMessage = "All local user data deleted (downloaded models + online keys kept)"
         refresh()
+    }
+
+    private fun parseReminderDueMs(text: String, nowMs: Long): Long {
+        val lower = text.lowercase(Locale.US)
+        val bnDigits = mapOf(
+            '০' to '0', '১' to '1', '২' to '2', '৩' to '3', '৪' to '4',
+            '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9',
+        )
+        val normalized = lower.map { bnDigits[it] ?: it }.joinToString("")
+        Regex("(\d+)\s*(মিনিট|minute|min)").find(normalized)?.let {
+            return nowMs + it.groupValues[1].toLong() * 60_000L
+        }
+        Regex("(\d+)\s*(ঘণ্টা|ঘন্টা|hour|hr)").find(normalized)?.let {
+            return nowMs + it.groupValues[1].toLong() * 3_600_000L
+        }
+        Regex("(\d{1,2}):(\d{2})").find(normalized)?.let {
+            val cal = java.util.Calendar.getInstance().apply {
+                timeInMillis = nowMs
+                set(java.util.Calendar.HOUR_OF_DAY, it.groupValues[1].toInt().coerceIn(0, 23))
+                set(java.util.Calendar.MINUTE, it.groupValues[2].toInt().coerceIn(0, 59))
+                set(java.util.Calendar.SECOND, 0)
+            }
+            if (cal.timeInMillis <= nowMs) cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            return cal.timeInMillis
+        }
+        return nowMs + 60 * 60_000L
     }
 }
 

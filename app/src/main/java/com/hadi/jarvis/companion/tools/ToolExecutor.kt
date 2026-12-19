@@ -23,6 +23,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Bus-driven tool executor enforcing validation, registry-owned safety fences,
@@ -40,7 +42,10 @@ class ToolExecutor(
     private val heldLockedTimeoutMs: Long = DEFAULT_HELD_LOCKED_TIMEOUT_MS,
     private val maxHeldQueueSize: Int = DEFAULT_MAX_HELD_QUEUE_SIZE,
     private val toolRunner: PhoneToolRunner = PhoneToolRunner(phoneAdapter),
-    private val registry: ToolRegistry = toolRunner.createFrozenRegistry(),
+    extraDefinitions: List<ToolDefinition> = emptyList(),
+    private val registry: ToolRegistry = ToolRegistry(
+        toolRunner.createFrozenRegistry().allDefinitions() + extraDefinitions,
+    ),
     private val fenceGate: ToolFenceGate = ToolFenceGate(),
     private val onlineToolPolicy: OnlineToolPolicy = object : OnlineToolPolicy {
         override fun isToolEnabled(provider: OnlineProvider, tool: String): Boolean = true
@@ -129,6 +134,47 @@ class ToolExecutor(
     }
 
     fun capabilities(): List<ToolCapability> = toolRunner.capabilities()
+
+    private val receiptWaiters = linkedMapOf<String, CompletableDeferred<ActionReceipt>>()
+
+    /**
+     * Online-brain tool dispatcher entry: publish the proposal through the
+     * same fence/confirmation path as L0 and await its terminal receipt.
+     */
+    suspend fun executeProposalAndAwait(
+        proposal: ToolProposal,
+        hasExternalSegments: Boolean,
+        userDerivedIntentTool: String?,
+        turnId: String? = null,
+    ): ActionReceipt {
+        val waiter = CompletableDeferred<ActionReceipt>()
+        synchronized(stateLock) { receiptWaiters[proposal.id] = waiter }
+        if (turnId != null) {
+            setTurnSecurityContext(turnId, hasExternalSegments, userDerivedIntentTool)
+        }
+        eventBus.publish(
+            JarvisEvent.ToolProposed(
+                proposal = proposal,
+                fence = registry.find(proposal.tool)?.fence ?: FenceLevel.CONFIRM,
+            ),
+            turnId = turnId,
+        )
+        val receipt = withTimeoutOrNull(45_000L) { waiter.await() }
+        synchronized(stateLock) { receiptWaiters.remove(proposal.id) }
+        return receipt ?: ActionReceipt(
+            proposalId = proposal.id,
+            tool = proposal.tool,
+            redactedParams = ToolParamRedactor.redact(proposal.tool, proposal.params),
+            fence = registry.find(proposal.tool)?.fence ?: FenceLevel.CONFIRM,
+            source = proposal.source,
+            onlineProvider = proposal.onlineProvider,
+            startedAtMonoMs = monotonicClockMs(),
+            endedAtMonoMs = monotonicClockMs(),
+            outcome = ReceiptOutcome.EXPIRED,
+            proofBn = null,
+            failureReasonBn = "Tool confirmation/execution timed out.",
+        )
+    }
 
     fun onDeviceUnlocked() {
         val toExecute = mutableListOf<ProposalSession>()
@@ -848,6 +894,7 @@ class ToolExecutor(
                 detail = "tool=${proposal.tool} fence=${fence.name} source=${proposal.source.name} outcome=${outcome.name} params=$paramsLog",
             ),
         )
+        synchronized(stateLock) { receiptWaiters.remove(receipt.proposalId) }?.complete(receipt)
         eventBus.publish(JarvisEvent.ToolFinished(receipt), turnId = turnId)
     }
 

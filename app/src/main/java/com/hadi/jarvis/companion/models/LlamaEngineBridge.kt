@@ -1,5 +1,6 @@
 package com.hadi.jarvis.companion.models
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Debug
 import android.os.SystemClock
@@ -7,6 +8,9 @@ import com.arm.aichat.AiChat
 import com.arm.aichat.InferenceEngine
 import java.io.File
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +30,7 @@ interface LlamaEngineBridge {
 
     suspend fun loadModel(modelId: String, modelFile: File): Boolean
     fun unloadModel()
+    fun cancelGeneration() {}
     fun isLoaded(): Boolean
     fun generate(prompt: String, predictLength: Int = 512): Flow<String>
     suspend fun benchmark(pp: Int = 16, tg: Int = 16, pl: Int = 16, nr: Int = 1): String
@@ -72,12 +77,50 @@ class RealLlamaEngineBridge(
         if (currentModelId == modelId && isLoaded()) {
             return true
         }
+        if (_state.value is LlamaBridgeState.Generating) {
+            _state.value = LlamaBridgeState.Error(modelId, "Generation in progress; stop it before loading another model")
+            return false
+        }
+        // RAM headroom: mmap still needs working set + KV cache. Refuse honestly
+        // instead of letting the native side OOM-kill the whole app.
+        val availBytes = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.availMem
+        }.getOrDefault(Long.MAX_VALUE)
+        val neededBytes = (modelFile.length() * 3L / 4L) + 300L * 1024L * 1024L
+        if (availBytes < neededBytes) {
+            _state.value = LlamaBridgeState.Error(
+                modelId,
+                "Not enough free RAM to load safely (${availBytes / (1024 * 1024)} MB free, need about ${neededBytes / (1024 * 1024)} MB). Close other apps and retry.",
+            )
+            return false
+        }
 
         unloadModel()
         _state.value = LlamaBridgeState.Loading(modelId)
 
         val startTime = clock()
         return try {
+            // Native library init is async; wait for it instead of failing the
+            // first Test with "Cannot load model in Initializing".
+            val initState = withTimeoutOrNull(30_000L) {
+                engine.state.first {
+                    it is InferenceEngine.State.Initialized ||
+                        it is InferenceEngine.State.ModelReady ||
+                        it is InferenceEngine.State.Error
+                }
+            }
+            if (initState == null || initState is InferenceEngine.State.Error) {
+                val detail = (initState as? InferenceEngine.State.Error)?.exception?.message
+                    ?: "native engine init timed out"
+                throw IllegalStateException("Native engine not ready: $detail")
+            }
+            if (initState is InferenceEngine.State.ModelReady) {
+                // A model is resident but bridge thought otherwise; unload first.
+                runCatching { engine.cleanUp() }
+            }
             engine.loadModel(modelFile.absolutePath)
             val loadTime = clock() - startTime
             lastColdLoadMs = loadTime
@@ -93,22 +136,42 @@ class RealLlamaEngineBridge(
     }
 
     override fun unloadModel() {
-        try {
-            engine.cleanUp()
-        } catch (_: Throwable) {
+        // Vendor cleanUp() throws outside ModelReady/Error and runBlocking-waits
+        // on its dispatcher; only call it when it is actually valid.
+        val vendorState = runCatching { engine.state.value }.getOrNull()
+        if (vendorState is InferenceEngine.State.ModelReady ||
+            vendorState is InferenceEngine.State.Error
+        ) {
+            runCatching { engine.cleanUp() }
         }
         currentModelId = null
+        lastColdLoadMs = null
         _state.value = LlamaBridgeState.Unloaded
     }
 
+    override fun cancelGeneration() {
+        // Cancel != unload: stop token generation, keep the model resident.
+        runCatching { engine.cancelGeneration() }
+    }
+
     override fun isLoaded(): Boolean {
-        return currentModelId != null && _state.value is LlamaBridgeState.Ready
+        return currentModelId != null &&
+            (_state.value is LlamaBridgeState.Ready || _state.value is LlamaBridgeState.Generating)
     }
 
     override fun generate(prompt: String, predictLength: Int): Flow<String> {
-        val modelId = currentModelId ?: error("No model loaded")
+        val modelId = currentModelId
+            ?: return kotlinx.coroutines.flow.flow {
+                throw IllegalStateException("No model loaded")
+            }
         _state.value = LlamaBridgeState.Generating(modelId)
-        return engine.sendUserPrompt(prompt, predictLength)
+        return engine.sendUserPrompt(prompt, predictLength).onCompletion {
+            // Always return to Ready (success, error or cancel) so the next
+            // turn does not unload+reload the whole model.
+            if (currentModelId == modelId && _state.value is LlamaBridgeState.Generating) {
+                _state.value = LlamaBridgeState.Ready(modelId, lastColdLoadMs ?: 0L)
+            }
+        }
     }
 
     override suspend fun benchmark(pp: Int, tg: Int, pl: Int, nr: Int): String {

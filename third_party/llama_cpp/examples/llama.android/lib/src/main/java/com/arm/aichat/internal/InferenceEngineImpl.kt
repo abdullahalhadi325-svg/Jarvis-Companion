@@ -115,6 +115,8 @@ internal class InferenceEngineImpl private constructor(
 
     private var _readyForSystemPrompt = false
     @Volatile
+    private var _nativeLibraryLoaded = false
+    @Volatile
     private var _cancelGeneration = false
 
     /**
@@ -133,6 +135,7 @@ internal class InferenceEngineImpl private constructor(
                 _state.value = InferenceEngine.State.Initializing
                 Log.i(TAG, "Loading native library...")
                 System.loadLibrary("ai-chat")
+                _nativeLibraryLoaded = true
                 init(nativeLibDir)
                 _state.value = InferenceEngine.State.Initialized
                 Log.i(TAG, "Native library loaded! System info: \n${systemInfo()}")
@@ -297,13 +300,22 @@ internal class InferenceEngineImpl private constructor(
                 }
 
                 is InferenceEngine.State.Error -> {
+                    if (!_nativeLibraryLoaded) {
+                        Log.w(TAG, "cleanUp ignored: native library never loaded")
+                        return@runBlocking Unit
+                    }
                     Log.i(TAG, "Resetting error states...")
                     _state.value = InferenceEngine.State.Initialized
                     Log.i(TAG, "States reset!")
                     Unit
                 }
 
-                else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
+                else -> {
+                    // Initialized/Uninitialized/Generating etc: nothing safe to
+                    // unload here; never throw into callers (bridge guards too).
+                    Log.w(TAG, "cleanUp ignored in ${state.javaClass.simpleName}")
+                    Unit
+                }
             }
         }
     }

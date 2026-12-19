@@ -159,6 +159,21 @@ class NotificationHub(
 
     fun listRules(): List<StandingReplyRule> = rules.values.toList()
 
+    fun rulesForPackage(packageName: String): List<StandingReplyRule> =
+        rules.values.filter { it.packageName == packageName && it.enabled && !it.paused }
+
+    fun clearAll() {
+        synchronized(this) {
+            allowedPackages.clear()
+            records.clear()
+            rules.clear()
+            replyLog.clear()
+            recentDedupeKeys.clear()
+            warningsCount = 0
+            falseWarningsCount = 0
+        }
+    }
+
     fun evaluateAutoReply(
         ruleId: String,
         packageName: String,

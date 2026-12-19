@@ -36,6 +36,9 @@ class ConversationController(
     private val thinkingWatchdogMs: Long = DEFAULT_THINKING_WATCHDOG_MS,
     private val workingWatchdogMs: Long = DEFAULT_WORKING_WATCHDOG_MS,
     private val confirmingWatchdogMs: Long = DEFAULT_CONFIRMING_WATCHDOG_MS,
+    private val speakingWatchdogMs: Long = DEFAULT_SPEAKING_WATCHDOG_MS,
+    /** Production voice loop speaks replies: reply -> Speaking -> SpeechFinished -> Idle. */
+    private val expectSpeechAfterReply: Boolean = false,
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow<JarvisState>(JarvisState.Idle)
@@ -206,11 +209,19 @@ class ConversationController(
 
                 is JarvisEvent.SpeechStarted -> {
                     val current = _state.value
-                    if ((current is JarvisState.Thinking || current is JarvisState.Working) &&
+                    if ((current is JarvisState.Thinking || current is JarvisState.Working ||
+                            current is JarvisState.Speaking) &&
                         turnId != null && turnId !in cancelledTurnIds && turnId == activeTurnId
                     ) {
                         cancelTimersLocked()
                         transitionStateLocked(JarvisState.Speaking, nowMs, turnId, "SPEECH_STARTED", pendingJourney)
+                        startStageWatchdogLocked(
+                            turnId = turnId,
+                            delayMs = speakingWatchdogMs,
+                            expectedStateCheck = { _state.value is JarvisState.Speaking },
+                            timeoutReasonBn = CAPTION_SPEAKING_TIMEOUT_BN,
+                            stageName = "Speaking",
+                        )
                     } else {
                         recordRejectedLocked(event, turnId, nowMs, "illegal_state_or_turn", pendingJourney)
                     }
@@ -426,16 +437,8 @@ class ConversationController(
         }
         adoptTurnIfNeededLocked(turnId, publications)
         cancelTimersLocked()
-        activeTurnId = null
         stillThinkingEmittedForTurn = false
-        rememberFinishedTurnLocked(turnId)
-        transitionStateLocked(
-            newState = JarvisState.Idle,
-            nowMs = nowMs,
-            turnId = turnId,
-            kind = "CLARIFICATION_${event.kind.name}",
-            journey = journey,
-        )
+        enterSpeakingOrIdleLocked(turnId, nowMs, "CLARIFICATION_${event.kind.name}", journey)
         publications += JarvisEvent.CaptionChanged(event.textBn) to turnId
     }
 
@@ -456,17 +459,34 @@ class ConversationController(
         }
         adoptTurnIfNeededLocked(turnId, publications)
         cancelTimersLocked()
-        activeTurnId = null
         stillThinkingEmittedForTurn = false
-        rememberFinishedTurnLocked(turnId)
-        transitionStateLocked(
-            newState = JarvisState.Idle,
-            nowMs = nowMs,
-            turnId = turnId,
-            kind = "DIRECT_REPLY_${event.source.name}",
-            journey = journey,
-        )
+        enterSpeakingOrIdleLocked(turnId, nowMs, "DIRECT_REPLY_${event.source.name}", journey)
         publications += JarvisEvent.CaptionChanged(event.textBn) to turnId
+    }
+
+
+    /** Reply is about to be spoken (or caption-only SpeechFinished follows). */
+    private fun enterSpeakingOrIdleLocked(
+        turnId: String,
+        nowMs: Long,
+        kind: String,
+        journey: MutableList<JourneyEntry>,
+    ) {
+        if (expectSpeechAfterReply) {
+            activeTurnId = turnId
+            transitionStateLocked(JarvisState.Speaking, nowMs, turnId, kind, journey)
+            startStageWatchdogLocked(
+                turnId = turnId,
+                delayMs = speakingWatchdogMs,
+                expectedStateCheck = { _state.value is JarvisState.Speaking },
+                timeoutReasonBn = CAPTION_SPEAKING_TIMEOUT_BN,
+                stageName = "Speaking",
+            )
+        } else {
+            activeTurnId = null
+            rememberFinishedTurnLocked(turnId)
+            transitionStateLocked(JarvisState.Idle, nowMs, turnId, kind, journey)
+        }
     }
 
     private fun handleConfirmationRequestedLocked(
@@ -606,25 +626,19 @@ class ConversationController(
         }
 
         cancelTimersLocked()
-        activeTurnId = null
         stillThinkingEmittedForTurn = false
-        rememberFinishedTurnLocked(turnId)
 
         when (receipt.outcome) {
             ReceiptOutcome.VERIFIED,
             ReceiptOutcome.UNVERIFIED,
             -> {
-                transitionStateLocked(
-                    JarvisState.Idle,
-                    nowMs,
-                    turnId,
-                    "TOOL_FINISHED_${receipt.outcome.name}",
-                    journey,
-                )
+                enterSpeakingOrIdleLocked(turnId, nowMs, "TOOL_FINISHED_${receipt.outcome.name}", journey)
                 publications += JarvisEvent.CaptionChanged(receipt.proofBn ?: "") to turnId
             }
 
             ReceiptOutcome.HELD_LOCKED -> {
+                activeTurnId = null
+                rememberFinishedTurnLocked(turnId)
                 rememberHeldLockedLocked(receipt.proposalId, turnId)
                 transitionStateLocked(
                     JarvisState.Idle,
@@ -639,6 +653,8 @@ class ConversationController(
             ReceiptOutcome.FAILED,
             ReceiptOutcome.REFUSED,
             -> {
+                activeTurnId = null
+                rememberFinishedTurnLocked(turnId)
                 val reason = receipt.failureReasonBn ?: CAPTION_TOOL_FAILED_FALLBACK_BN
                 transitionStateLocked(
                     JarvisState.Error(reason),
@@ -654,13 +670,7 @@ class ConversationController(
             ReceiptOutcome.EXPIRED,
             -> {
                 val reason = receipt.failureReasonBn ?: ""
-                transitionStateLocked(
-                    JarvisState.Idle,
-                    nowMs,
-                    turnId,
-                    "TOOL_FINISHED_${receipt.outcome.name}",
-                    journey,
-                )
+                enterSpeakingOrIdleLocked(turnId, nowMs, "TOOL_FINISHED_${receipt.outcome.name}", journey)
                 publications += JarvisEvent.CaptionChanged(reason) to turnId
             }
         }
@@ -953,6 +963,7 @@ class ConversationController(
         const val DEFAULT_THINKING_WATCHDOG_MS = 90_000L
         const val DEFAULT_WORKING_WATCHDOG_MS = 20_000L
         const val DEFAULT_CONFIRMING_WATCHDOG_MS = 35_000L
+        const val DEFAULT_SPEAKING_WATCHDOG_MS = 90_000L
 
         private const val MAX_CANCELLED_TURNS = 256
         private const val MAX_HELD_LOCKED = 128
@@ -965,6 +976,7 @@ class ConversationController(
         const val CAPTION_CONFIRMING_TIMEOUT_BN = "নিশ্চিতকরণের সময় শেষ হয়েছে।"
         const val CAPTION_CONFIRM_DENIED_USER_BN = "অনুমোদন বাতিল করা হয়েছে।"
         const val CAPTION_CONFIRM_DENIED_TIMEOUT_BN = "নিশ্চিতকরণের সময় শেষ হয়েছে।"
+        const val CAPTION_SPEAKING_TIMEOUT_BN = "বলতে বেশি সময় লাগছে, থামানো হয়েছে।"
         const val CAPTION_TOOL_FAILED_FALLBACK_BN = "কাজটি সম্পন্ন করা যায়নি।"
     }
 }

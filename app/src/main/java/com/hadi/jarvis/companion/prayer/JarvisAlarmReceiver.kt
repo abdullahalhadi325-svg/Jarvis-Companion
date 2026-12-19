@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.media.RingtoneManager
 import android.os.Build
+import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import com.hadi.jarvis.companion.R
 import java.util.Locale
@@ -40,6 +42,7 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, "$body (snoozed 10m)")
                 putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+                putExtra(EXTRA_SPEAK_TEXT, intent.getStringExtra(EXTRA_SPEAK_TEXT))
             }
             val pi = PendingIntent.getBroadcast(
                 context,
@@ -93,6 +96,7 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, body)
                 putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+                putExtra(EXTRA_SPEAK_TEXT, speakText)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -137,6 +141,14 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
         if (!speakText.isNullOrBlank()) {
             val pending = goAsync()
             var ttsRef: TextToSpeech? = null
+            var finished = false
+            fun finishOnce() {
+                if (!finished) {
+                    finished = true
+                    runCatching { ttsRef?.shutdown() }
+                    pending.finish()
+                }
+            }
             ttsRef = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val tts = ttsRef
@@ -145,9 +157,20 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
                     if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                         tts?.language = Locale.US
                     }
-                    tts?.speak(speakText, TextToSpeech.QUEUE_FLUSH, null, "jarvis_alarm_$notificationId")
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) = Unit
+                        override fun onDone(utteranceId: String?) = finishOnce()
+                        @Deprecated("deprecated")
+                        override fun onError(utteranceId: String?) = finishOnce()
+                        override fun onError(utteranceId: String?, errorCode: Int) = finishOnce()
+                    })
+                    val spoken = tts?.speak(
+                        speakText, TextToSpeech.QUEUE_FLUSH, null, "jarvis_alarm_$notificationId",
+                    )
+                    if (spoken == TextToSpeech.ERROR) finishOnce()
+                } else {
+                    finishOnce()
                 }
-                pending.finish()
             }
         }
     }
@@ -164,6 +187,13 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
                 ).apply {
                     description = context.getString(R.string.notification_channel_reminders_desc)
                     enableVibration(true)
+                    setSound(
+                        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build(),
+                    )
                 }
                 manager.createNotificationChannel(channel)
             }

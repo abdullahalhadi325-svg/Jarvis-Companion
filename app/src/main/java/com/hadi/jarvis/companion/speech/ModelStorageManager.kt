@@ -62,7 +62,7 @@ object ModelVerificationMarker {
     }
 
     fun directorySignature(dir: File): Pair<Long, Long> {
-        val ignored = setOf(".ready_verified", ".ready_unverified", ".source_url", ".archive_sha256")
+        val ignored = setOf(".ready_verified", ".ready_unverified", ".source_url", ".archive_sha256", "jarvis_keywords.txt")
         val files = dir.walkTopDown()
             .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
             .toList()
@@ -143,7 +143,7 @@ object ModelVerificationPolicy {
         if (expectedSha256 != null) {
             val normalizedExpected = expectedSha256.trim().lowercase()
             if (actual != normalizedExpected) {
-                partFile.delete()
+                // Keep .part for resume/inspection; Delete restarts clean.
                 return VerificationOutcome.Mismatch(
                     expected = normalizedExpected,
                     actual = actual,
@@ -254,7 +254,7 @@ class ModelStorageManager(
             return@withContext ModelAcquisitionResult.Failed("Model files not found on disk")
         }
 
-        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA, "jarvis_keywords.txt")
         val payloadFiles = dir.walkTopDown()
             .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
             .sortedBy { it.relativeTo(dir).path }
@@ -350,7 +350,10 @@ class ModelStorageManager(
         expectedSha256: String?,
         onPhase: (ModelStoragePhase) -> Unit,
     ): ModelAcquisitionResult = withContext(Dispatchers.IO) {
-        val storageCheck = checkAvailableSpace(expectedSizeBytes)
+        val existingPartBytes = partBytes(id)
+        val storageCheck = checkAvailableSpace(
+            expectedSizeBytes?.minus(existingPartBytes)?.coerceAtLeast(0L),
+        )
         if (!storageCheck.allowed) {
             return@withContext ModelAcquisitionResult.Failed(
                 storageCheck.reason ?: "Insufficient storage space",
@@ -382,10 +385,20 @@ class ModelStorageManager(
                     "HTTP $code ${connection.responseMessage ?: ""} — progress kept, tap Download to resume".trim(),
                 )
             }
+            if (code == 206 && resumeFrom > 0L) {
+                val rangeStart = parseContentRangeStart(connection.getHeaderField("Content-Range"))
+                if (rangeStart != null && rangeStart != resumeFrom) {
+                    return@withContext ModelAcquisitionResult.Failed(
+                        "Server resumed at wrong offset ($rangeStart != $resumeFrom) — progress kept, tap Download to retry",
+                    )
+                }
+            }
             val append = code == 206 && resumeFrom > 0L
             val startBytes = if (append) resumeFrom else 0L
+            // 200 = server ignored Range and sends the whole file: total is
+            // contentLength alone, NOT contentLength + already-downloaded.
             val totalBytes = parseContentRangeTotal(connection.getHeaderField("Content-Range"))
-                ?: connection.contentLengthLong.takeIf { it > 0L }?.plus(startBytes)
+                ?: connection.contentLengthLong.takeIf { it > 0L }?.plus(if (append) startBytes else 0L)
                 ?: expectedSizeBytes
             if (totalBytes != null) {
                 val postConnectSpace = checkAvailableSpace((totalBytes - startBytes).coerceAtLeast(0L))
@@ -569,9 +582,10 @@ class ModelStorageManager(
             archiveFile.delete()
             null
         } catch (t: Throwable) {
-            archiveFile.delete()
+            // Keep the archive: extraction may have failed on space; deleting
+            // would force a full re-download.
             clearMarkers(dir)
-            ModelAcquisitionResult.Failed("Archive extraction failed: ${t.message ?: t::class.java.simpleName}")
+            ModelAcquisitionResult.Failed("Archive extraction failed (archive kept, free space and tap Verify/Download): ${t.message ?: t::class.java.simpleName}")
         }
     }
 
@@ -590,7 +604,8 @@ class ModelStorageManager(
     }
 
     private fun hasPayloadFiles(dir: File): Boolean {
-        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
+        // A lone generated keywords/tokens file is NOT a ready model.
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA, "jarvis_keywords.txt", "tokens.txt")
         return dir.listFiles()?.any { it.name !in ignored && !it.name.endsWith(".part") } == true
     }
 
@@ -624,7 +639,7 @@ class ModelStorageManager(
     }
 
     private fun payloadSha256(dir: File): String {
-        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA, "jarvis_keywords.txt")
         val files = dir.walkTopDown()
             .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
             .sortedBy { it.relativeTo(dir).path }
@@ -641,6 +656,11 @@ class ModelStorageManager(
             }
         }
         return digest.digest().joinToString(separator = "") { "%02x".format(it) }
+    }
+
+    private fun parseContentRangeStart(header: String?): Long? {
+        val range = header?.substringAfter("bytes", "")?.trim()?.substringBefore('-')?.trim()
+        return range?.toLongOrNull()
     }
 
     private fun parseContentRangeTotal(header: String?): Long? {

@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
@@ -52,7 +53,8 @@
 
         <service
             android:name=".models.ModelDownloadService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".speech.WakeListeningService"
@@ -109,19 +111,7 @@
         <receiver
             android:name=".prayer.JarvisAlarmReceiver"
             android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.hadi.jarvis.companion.prayer.PRAYER_ALARM" />
-                <action android:name="com.hadi.jarvis.companion.prayer.ROUTINE_ALARM" />
-                <action android:name="com.hadi.jarvis.companion.prayer.REMINDER_ALARM" />
-                <action android:name="com.hadi.jarvis.companion.prayer.FOCUS_END" />
-                <action android:name="com.hadi.jarvis.companion.prayer.ALARM_SNOOZE" />
-                <action android:name="com.hadi.jarvis.companion.prayer.ALARM_DISMISS" />
-                <action android:name="com.hadi.jarvis.companion.core.RESCHEDULE_ALARMS" />
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
+            android:exported="false" />
     </application>
 
 </manifest>

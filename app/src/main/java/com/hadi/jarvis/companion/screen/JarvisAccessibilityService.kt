@@ -51,6 +51,12 @@ class JarvisAccessibilityService : AccessibilityService() {
             return
         }
 
+        if (isRecording.get() && !guard.isPackageAllowed(pkg)) {
+            // Recording only inside owner-allowlisted apps (audit P0).
+            isRecording.set(false)
+            onRecordingAbortedListener.get()?.invoke("Recording stopped: $pkg is not on the screen allowlist.")
+            return
+        }
         if (isRecording.get() && ev.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             val label = ev.text?.joinToString(" ")?.trim().orEmpty()
                 .ifBlank { ev.contentDescription?.toString()?.trim().orEmpty() }
@@ -212,6 +218,53 @@ class JarvisAccessibilityService : AccessibilityService() {
             val svc = activeInstanceRef.get()
                 ?: return Result.failure(IllegalStateException("Accessibility Service not connected"))
             return svc.performScrollForwardInternal()
+        }
+
+        /** Current window snapshot for the guard (empty if unavailable). */
+        fun snapshot(): ScreenTreeSnapshot {
+            val svc = activeInstanceRef.get()
+                ?: return ScreenTreeSnapshot("", "unavailable", emptyList())
+            val root = svc.rootInActiveWindow
+                ?: return ScreenTreeSnapshot(lastForegroundPackage.orEmpty(), "no-window", emptyList())
+            val nodes = mutableListOf<ScreenNodeSnapshot>()
+            fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 12 || nodes.size >= 200) return
+                nodes += ScreenNodeSnapshot(
+                    id = node.viewIdResourceName.orEmpty(),
+                    text = node.text?.toString().orEmpty().take(80),
+                    contentDescription = node.contentDescription?.toString().orEmpty().take(80),
+                    className = node.className?.toString().orEmpty(),
+                    clickable = node.isClickable,
+                    editable = node.isEditable,
+                    isPasswordField = node.isPassword,
+                )
+                for (i in 0 until node.childCount) walk(node.getChild(i), depth + 1)
+            }
+            walk(root, 0)
+            val pkg = root.packageName?.toString()?.lowercase().orEmpty()
+            val hash = (pkg + nodes.joinToString("|") { it.text + it.contentDescription }).hashCode().toString()
+            return ScreenTreeSnapshot(pkg, hash, nodes)
+        }
+
+        /** Perform one guarded action; guard checks happen in ScreenControlGuard. */
+        fun perform(request: ScreenActionRequest): Boolean {
+            val result = when (request.kind) {
+                ScreenActionKind.READ -> Result.success("read")
+                ScreenActionKind.TAP -> tapByLabel(request.targetLabel)
+                ScreenActionKind.SCROLL -> scrollForward()
+                ScreenActionKind.TYPE -> typeText(request.typedText.orEmpty())
+                ScreenActionKind.BACK -> performBack()
+                ScreenActionKind.HOME -> performHome()
+                ScreenActionKind.RECENTS -> {
+                    val svc = activeInstanceRef.get()
+                    if (svc != null && svc.performGlobalAction(GLOBAL_ACTION_RECENTS)) {
+                        Result.success("recents")
+                    } else {
+                        Result.failure(IllegalStateException("Recents rejected"))
+                    }
+                }
+            }
+            return result.isSuccess
         }
 
         fun typeText(text: String): Result<String> {

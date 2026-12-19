@@ -25,7 +25,7 @@ class ModelVerificationPolicyTest {
             )
 
             assertTrue(outcome is VerificationOutcome.Mismatch)
-            assertFalse("Part file must be deleted on mismatch", partFile.exists())
+            assertTrue("Part file must be kept on mismatch for resume (audit P0)", partFile.exists())
             assertFalse("Target file must not be created on mismatch", targetFile.exists())
         } finally {
             tempDir.deleteRecursively()

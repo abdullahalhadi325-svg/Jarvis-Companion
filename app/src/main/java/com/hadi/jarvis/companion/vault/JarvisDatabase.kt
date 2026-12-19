@@ -405,7 +405,7 @@ class JarvisDatabase(context: Context) :
     fun listConsoleMessages(limit: Int = 120): List<PersistedConsoleMessage> {
         val out = mutableListOf<PersistedConsoleMessage>()
         readableDatabase.rawQuery(
-            "SELECT id, sender, text, timestamp_label, router_badge, receipt_summary, receipt_verified, is_error, created_ms FROM console_messages ORDER BY created_ms ASC LIMIT ?",
+            "SELECT id, sender, text, timestamp_label, router_badge, receipt_summary, receipt_verified, is_error, created_ms FROM console_messages ORDER BY created_ms DESC LIMIT ?",
             arrayOf(limit.toString()),
         ).use { c ->
             while (c.moveToNext()) {

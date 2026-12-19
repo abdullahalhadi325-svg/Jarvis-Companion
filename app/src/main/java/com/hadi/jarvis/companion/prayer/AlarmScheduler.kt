@@ -273,6 +273,26 @@ object AlarmScheduler {
         return total
     }
 
+    /** Cancel every prayer/reminder/focus alarm (delete-all, prayer OFF). */
+    fun cancelAllAlarms(context: Context) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        PrayerName.entries.filter { it != PrayerName.SUNRISE }.forEach { prayer ->
+            cancelAlarm(context, am, requestCodeForPrayer(prayer), JarvisAlarmReceiver.ACTION_PRAYER_ALARM)
+        }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.getStringSet(KEY_REMINDER_IDS, emptySet()).orEmpty().forEach { raw ->
+            val id = raw.substringBefore('|')
+            cancelAlarm(context, am, requestCodeForReminder(id), JarvisAlarmReceiver.ACTION_REMINDER_ALARM)
+        }
+        prefs.edit()
+            .putStringSet(KEY_REMINDER_IDS, emptySet())
+            .putBoolean(KEY_PRAYER_ALARMS_ENABLED, false)
+            .putInt(KEY_LAST_COUNT, 0)
+            .putString(KEY_LAST_SUMMARY, "Prayer alarms off")
+            .apply()
+        cancelFocusEndAlarm(context)
+    }
+
     fun currentStatus(context: Context): ScheduledAlarmStatus {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val count = prefs.getInt(KEY_LAST_COUNT, 0)
@@ -334,5 +354,5 @@ object AlarmScheduler {
     }
 
     private fun requestCodeForPrayer(prayer: PrayerName): Int = 4100 + prayer.ordinal
-    private fun requestCodeForReminder(id: String): Int = 5000 + (id.hashCode() and 0x0FFF)
+    private fun requestCodeForReminder(id: String): Int = 100_000 + (id.hashCode() and 0x0FFF_FFFF)
 }

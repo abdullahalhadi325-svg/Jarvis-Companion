@@ -40,6 +40,7 @@ import kotlinx.coroutines.withContext
 internal class SherpaSpeechEngine(
     private val nanoTimeSource: () -> Long = { System.nanoTime() },
     private val onTtsLevel: (Float) -> Unit = {},
+    private val onMicLevel: (Float) -> Unit = {},
 ) : SpeechSpikeEngine {
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -68,13 +69,18 @@ internal class SherpaSpeechEngine(
     @Volatile
     private var activeAudioTrack: AudioTrack? = null
 
+    /** TTS speed multiplier from settings (1.0 = normal). Pitch has no Piper
+     *  equivalent and is honestly not applied. */
+    @Volatile
+    var ttsSpeed: Float = 1.0f
+
     override suspend fun startKws(
         modelDir: File,
         keywordsThreshold: Float,
         onEvent: (KwsEngineEvent) -> Unit,
     ) {
+        val startEpoch = snapshotAndAwaitPendingRelease()
         micMutex.withLock {
-            val startEpoch = snapshotAndAwaitPendingRelease()
             stopKwsUnlocked()
             stopVadSttUnlocked()
 
@@ -184,8 +190,8 @@ internal class SherpaSpeechEngine(
         minSilenceDurationSec: Float,
         onEvent: (VadSttEngineEvent) -> Unit,
     ) {
+        val startEpoch = snapshotAndAwaitPendingRelease()
         micMutex.withLock {
-            val startEpoch = snapshotAndAwaitPendingRelease()
             stopVadSttUnlocked()
             stopKwsUnlocked()
 
@@ -651,6 +657,15 @@ internal class SherpaSpeechEngine(
 
                 vad.acceptWaveform(slice)
                 stream.acceptWaveform(slice, SAMPLE_RATE_HZ)
+                run {
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val v = slice[i].toDouble()
+                        sumSq += v * v
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
+                    onMicLevel(((rms - 0.008f).coerceAtLeast(0f) * 7.0f).coerceIn(0f, 1f))
+                }
 
                 val isSpeakingNow = vad.isSpeechDetected()
                 if (!wasSpeaking && isSpeakingNow) {
@@ -702,8 +717,10 @@ internal class SherpaSpeechEngine(
             if (trailing.isNotEmpty()) {
                 onEvent(VadSttEngineEvent.FinalTranscript(trailing, monotonicMsNow()))
             }
+            onMicLevel(0f)
             onEvent(VadSttEngineEvent.Stopped())
         } catch (ce: CancellationException) {
+            onMicLevel(0f)
             readySignal.complete(Unit)
             onEvent(VadSttEngineEvent.Stopped())
             throw ce
@@ -731,7 +748,7 @@ internal class SherpaSpeechEngine(
         val sampleRate = tts.sampleRate()
 
         try {
-            tts.generateWithCallback(text, 0, 1.0f) { chunk ->
+            tts.generateWithCallback(text, 0, (1.0f / ttsSpeed.coerceIn(0.6f, 1.6f))) { chunk ->
                 if (ttsCancelled.get()) {
                     return@generateWithCallback 0
                 }

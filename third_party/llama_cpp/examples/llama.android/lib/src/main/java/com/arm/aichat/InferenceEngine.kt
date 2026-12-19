@@ -40,6 +40,9 @@ interface InferenceEngine {
      */
     fun cleanUp()
 
+    /** Stop ongoing token generation without unloading the model. */
+    fun cancelGeneration() {}
+
     /**
      * Cleans up resources when the engine is no longer needed.
      */

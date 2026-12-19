@@ -98,6 +98,20 @@ class MemoryManager(
         return true
     }
 
+    fun restoreMemory(items: List<LongTermMemoryItem>) {
+        items.forEach { item ->
+            if (SensitivityScreen.screen(item.value).categories.none { it.name == "OTP_PIN_PASSWORD" }) {
+                memory[item.id] = item
+            }
+        }
+    }
+
+    fun clearAll() {
+        memory.clear()
+        recentPeople.clear()
+        slots = ContextSlots()
+    }
+
     fun listMemory(): List<LongTermMemoryItem> {
         val now = wallClockMs()
         memory.entries.removeAll { it.value.expiresEpochMs != null && it.value.expiresEpochMs!! <= now }

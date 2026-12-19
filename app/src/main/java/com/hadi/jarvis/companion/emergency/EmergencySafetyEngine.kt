@@ -118,6 +118,28 @@ class EmergencySafetyEngine(
     fun isRealContactArmed(): Boolean =
         realContact != null && testPassed && personInformedConfirmed
 
+    fun restoreContact(contact: BackupContact?, testPassed: Boolean, personInformed: Boolean, armed: Boolean) {
+        realContact = contact?.copy(isTestNumber = false)
+        this.testPassed = testPassed && realContact != null
+        personInformedConfirmed = personInformed && realContact != null
+        theftDetectionArmed = armed && isRealContactArmed()
+    }
+
+    fun backupContactOrNull(): BackupContact? = realContact
+    fun testPassedFlag(): Boolean = testPassed
+    fun personInformedFlag(): Boolean = personInformedConfirmed
+
+    fun clearAll() {
+        realContact = null
+        testContact = null
+        testPassed = false
+        personInformedConfirmed = false
+        theftDetectionArmed = false
+        dangerDetectionArmed = false
+        offlineQueue.clear()
+        askingActive = false
+    }
+
     fun maskedBackupDisplay(): String =
         realContact?.maskedNumber() ?: "Not configured"
 

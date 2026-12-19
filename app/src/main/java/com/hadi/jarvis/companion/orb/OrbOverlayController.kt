@@ -178,6 +178,13 @@ class OrbOverlayController(
         overlayOrbView?.setVoiceControl(clamped, _state.value.simulateVoice)
     }
 
+    /** Live mic/TTS level from the voice loop; drives overlay orb beat. */
+    fun setLiveVoiceLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        _state.update { it.copy(manualVoiceLevel = clamped, simulateVoice = false) }
+        overlayOrbView?.setVoiceControl(clamped, false)
+    }
+
     fun setSimulateVoice(enabled: Boolean) {
         _state.update { it.copy(simulateVoice = enabled) }
         overlayOrbView?.setVoiceControl(_state.value.manualVoiceLevel, enabled)

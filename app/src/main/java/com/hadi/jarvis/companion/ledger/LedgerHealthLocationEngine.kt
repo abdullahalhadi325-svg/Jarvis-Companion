@@ -168,6 +168,19 @@ class LedgerHealthLocationEngine(
         return safe
     }
 
+    /** Restore persisted rows into the engine so totals survive process death. */
+    fun restoreEntries(items: List<LedgerItem>) {
+        items.forEach { item ->
+            if (item.category == LedgerCategory.PROMISE && !item.confirmed) {
+                pendingPromises[item.id] = item
+            } else {
+                entries[item.id] = item
+            }
+        }
+    }
+
+    fun allEntries(): List<LedgerItem> = entries.values.toList() + pendingPromises.values.toList()
+
     fun confirmPromise(id: String, accepted: Boolean): Boolean {
         val item = pendingPromises.remove(id) ?: return false
         if (!accepted) {

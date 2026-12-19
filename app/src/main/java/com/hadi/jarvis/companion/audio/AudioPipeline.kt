@@ -88,6 +88,14 @@ class AudioPipeline(
     private val _highRateVoiceLevel = MutableStateFlow(0f)
     val highRateVoiceLevel: StateFlow<Float> = _highRateVoiceLevel.asStateFlow()
 
+    /**
+     * When true, the production voice loop (Sherpa VAD+STT, own AudioRecord)
+     * owns the mic on Talk; this pipeline must not also open the recorder.
+     * Frames/levels then come from the speech engine, not this pipeline.
+     */
+    @Volatile
+    var externalVoiceLoopOwnsMic: Boolean = false
+
     fun attachToBus(): AutoCloseable = eventBus.subscribe(::onEnvelope)
 
     fun onEnvelope(envelope: BusEnvelope) {
@@ -124,6 +132,9 @@ class AudioPipeline(
             }
 
             JarvisEvent.TalkTriggered -> {
+                if (externalVoiceLoopOwnsMic) {
+                    return
+                }
                 if (turnId.isNullOrBlank()) {
                     return
                 }
@@ -459,7 +470,7 @@ class AudioPipeline(
             )
         }
 
-        val frameLevel = computeRmsNormalized(samples)
+        val frameLevel = normalizeVoiceLevel(computeRmsNormalized(samples))
         if (activeVoiceEpoch == expectedEpoch) {
             _highRateVoiceLevel.value = frameLevel
         }
@@ -575,6 +586,16 @@ class AudioPipeline(
 
     companion object {
         private const val MAX_CANCELLED_TURNS = 256
+
+        /**
+         * Map raw mic RMS (normal speech ~0.02-0.10) into the 0..1 envelope
+         * range the approved orb preview uses (~0.35-1.0), with a noise gate.
+         * Without this the orb beat was ~1% and invisible (audit P0).
+         */
+        fun normalizeVoiceLevel(rms: Float): Float {
+            val gated = (rms - 0.008f).coerceAtLeast(0f)
+            return (gated * 7.0f).coerceIn(0f, 1f)
+        }
 
         fun computeRmsNormalized(samples: ShortArray): Float {
             if (samples.isEmpty()) return 0f

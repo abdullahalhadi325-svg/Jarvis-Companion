@@ -57,10 +57,20 @@ class BrainModelManager(
             val file = getModelFile(entry)
             val resident = engineBridge.loadedModelId == entry.id && engineBridge.isLoaded()
 
-            if (file.isFile && file.length() > 0L) {
+            val part = File(dir, "${fileNameFromUrl(entry.url)}.part")
+            if (file.isFile && file.length() > 0L &&
+                (entry.sizeBytes == null || file.length() >= entry.sizeBytes)
+            ) {
                 val markerVerified = File(dir, MARKER_VERIFIED)
                 val isVerified = readMarkerMatches(markerVerified, file, entry.sha256)
                 updated[entry.id] = BrainModelState.Ready(file, isVerified, resident)
+            } else if (part.isFile && part.length() > 0L) {
+                val total = entry.sizeBytes
+                updated[entry.id] = BrainModelState.Failed(
+                    "Paused download: ${part.length() / (1024L * 1024L)} MB" +
+                        (total?.let { " / ${it / (1024L * 1024L)} MB" } ?: "") +
+                        " kept — tap Download to resume",
+                )
             } else {
                 updated[entry.id] = BrainModelState.NotDownloaded
             }
@@ -172,13 +182,18 @@ class BrainModelManager(
             return@withContext false
         }
 
-        val spaceErr = checkFreeSpace(entry.sizeBytes)
+        val dir0 = File(modelsDir, entry.id).apply { mkdirs() }
+        val existingPart = File(dir0, "${fileNameFromUrl(entry.url)}.part")
+        val alreadyBytes = if (existingPart.isFile) existingPart.length() else 0L
+        val spaceErr = checkFreeSpace(
+            entry.sizeBytes?.minus(alreadyBytes)?.coerceAtLeast(0L),
+        )
         if (spaceErr != null) {
             updateState(modelId, BrainModelState.Failed(spaceErr))
             return@withContext false
         }
 
-        val dir = File(modelsDir, entry.id).apply { mkdirs() }
+        val dir = dir0
         val fileName = fileNameFromUrl(entry.url)
         val partFile = File(dir, "$fileName.part")
         val targetFile = File(dir, fileName)
@@ -192,6 +207,13 @@ class BrainModelManager(
             if (code !in 200..299 && code != 416) {
                 updateState(modelId, BrainModelState.Failed("HTTP $code ${connection.responseMessage.orEmpty()} — progress kept, tap Download to resume".trim()))
                 return@withContext false
+            }
+            if (code == 206 && resumeFrom > 0L) {
+                val rangeStart = parseContentRangeStart(connection.getHeaderField("Content-Range"))
+                if (rangeStart != null && rangeStart != resumeFrom) {
+                    updateState(modelId, BrainModelState.Failed("Server resumed at wrong offset ($rangeStart != $resumeFrom) — progress kept, tap Download to retry"))
+                    return@withContext false
+                }
             }
             val append = code == 206 && resumeFrom > 0L
             val startBytes = if (append || code == 416) resumeFrom else 0L
@@ -228,13 +250,20 @@ class BrainModelManager(
                 }
             }
 
+            // Truncated stream: keep .part for resume, never hash-delete progress.
+            val expectedTotal = totalBytes ?: entry.sizeBytes
+            if (expectedTotal != null && partFile.length() < expectedTotal) {
+                updateState(modelId, BrainModelState.Failed("Download cut short at ${partFile.length() / (1024L * 1024L)} MB — progress kept, tap Download to resume"))
+                return@withContext false
+            }
             updateState(modelId, BrainModelState.Verifying)
             val computedHash = computeSha256(partFile)
             if (entry.sha256 != null) {
                 val expected = entry.sha256.trim().lowercase()
                 if (!computedHash.equals(expected, ignoreCase = true)) {
-                    partFile.delete()
-                    updateState(modelId, BrainModelState.Failed("SHA-256 mismatch: expected $expected, got $computedHash"))
+                    // Keep .part: a corrupt tail can be re-fetched; deleting
+                    // would throw away gigabytes of progress. User can Delete.
+                    updateState(modelId, BrainModelState.Failed("SHA-256 mismatch — file kept for inspection/resume; Delete the model to restart clean. Expected ${expected.take(12)}…, got ${computedHash.take(12)}…"))
                     return@withContext false
                 }
             }
@@ -305,8 +334,7 @@ class BrainModelManager(
             if (entry.sha256 != null) {
                 val expected = entry.sha256.trim().lowercase()
                 if (!computedHash.equals(expected, ignoreCase = true)) {
-                    partFile.delete()
-                    updateState(modelId, BrainModelState.Failed("Import failed: SHA-256 mismatch with catalog"))
+                    updateState(modelId, BrainModelState.Failed("Import failed: SHA-256 mismatch with catalog (kept .part; Delete to restart)"))
                     return@withContext false
                 }
             }
@@ -473,6 +501,12 @@ class BrainModelManager(
         val entry = catalogMap[modelId] ?: return 0L
         val part = File(File(modelsDir, entry.id), "${fileNameFromUrl(entry.url)}.part")
         return if (part.isFile) part.length() else 0L
+    }
+
+    private fun parseContentRangeStart(header: String?): Long? {
+        // "bytes 100-199/1234"
+        val range = header?.substringAfter("bytes", "")?.trim()?.substringBefore('-')?.trim()
+        return range?.toLongOrNull()
     }
 
     private fun parseContentRangeTotal(header: String?): Long? {

@@ -69,6 +69,8 @@ class JarvisNotificationListenerService : NotificationListenerService() {
         }
 
         val recId = "${posted.key}_${posted.postTime}"
+        // Layer gate: notifications layer off = no ingest, no auto-reply.
+        if (layerEnabledRef.get()?.invoke() == false) return
         val rec = hub.ingest(
             id = recId,
             packageName = pkg,
@@ -78,6 +80,27 @@ class JarvisNotificationListenerService : NotificationListenerService() {
         ) ?: return
 
         onIngestedListener.get()?.invoke(rec)
+
+        // Standing reply dispatch (audit P0: evaluate + send were dead code).
+        // Every fence in evaluateAutoReply must pass; sender must be allowlisted.
+        if (hasRemoteInput && rec.scamScore < 55) {
+            val quiet = quietHoursRef.get()?.invoke() == true
+            for (rule in hub.rulesForPackage(pkg)) {
+                val decision = hub.evaluateAutoReply(
+                    ruleId = rule.id,
+                    packageName = pkg,
+                    senderLabel = rec.senderLabel,
+                    rawText = text,
+                    hasRemoteInput = hasRemoteInput,
+                    isQuietHours = quiet,
+                )
+                if (decision == ReplyDecision.SEND_ALLOWED) {
+                    val sent = sendReplyForKey(this, posted.key, rule.replyTemplateBn)
+                    onReplySentListener.get()?.invoke(rule, rec, sent.isSuccess)
+                    break
+                }
+            }
+        }
 
         if (rec.scamScore >= 55) {
             postScamWarningNotification(
@@ -105,11 +128,24 @@ class JarvisNotificationListenerService : NotificationListenerService() {
 
         private val hubRef = AtomicReference<NotificationHub?>(null)
         private val onIngestedListener = AtomicReference<((NotificationRecord) -> Unit)?>(null)
+        private val layerEnabledRef = AtomicReference<(() -> Boolean)?>(null)
+        private val quietHoursRef = AtomicReference<(() -> Boolean)?>(null)
+        private val onReplySentListener =
+            AtomicReference<((StandingReplyRule, NotificationRecord, Boolean) -> Unit)?>(null)
         private val replyActions = ConcurrentHashMap<String, CachedReplyAction>()
 
-        fun bind(hub: NotificationHub, onIngested: ((NotificationRecord) -> Unit)? = null) {
+        fun bind(
+            hub: NotificationHub,
+            onIngested: ((NotificationRecord) -> Unit)? = null,
+            layerEnabled: (() -> Boolean)? = null,
+            isQuietHours: (() -> Boolean)? = null,
+            onReplySent: ((StandingReplyRule, NotificationRecord, Boolean) -> Unit)? = null,
+        ) {
             hubRef.set(hub)
             onIngestedListener.set(onIngested)
+            layerEnabledRef.set(layerEnabled)
+            quietHoursRef.set(isQuietHours)
+            onReplySentListener.set(onReplySent)
         }
 
         /**

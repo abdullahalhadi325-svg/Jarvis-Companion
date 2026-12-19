@@ -155,6 +155,24 @@ class ScreenControlGuard(
 
     fun allowedList(): Set<String> = allowedPackages.toSet()
 
+    fun restoreAllowed(packages: Set<String>, emergencyStopped: Boolean) {
+        allowedPackages.clear()
+        packages.forEach { pkg ->
+            val clean = pkg.trim().lowercase()
+            if (clean.isNotEmpty() && !isHardBlocked(clean)) allowedPackages += clean
+        }
+        this.emergencyStopped = emergencyStopped
+    }
+
+    fun clearAll() {
+        allowedPackages.clear()
+        ownerBlockedPackages.clear()
+        recordedSkills.clear()
+        activeRecordingSteps.clear()
+        recordingPackage = null
+        emergencyStopped = false
+    }
+
     fun startTask() {
         emergencyStopped = false
         taskStartMs = wallClockMs()
