@@ -303,6 +303,7 @@ private fun ManifestEntryCard(
 ) {
     val isBusy = entry.status is SpikeModelStatus.Downloading ||
         entry.status is SpikeModelStatus.Verifying ||
+        entry.status is SpikeModelStatus.VerifyingProgress ||
         entry.status is SpikeModelStatus.Extracting
 
     SpikeSectionSurface {
@@ -711,6 +712,7 @@ private fun statusTextColor(status: SpikeModelStatus) = when (status) {
     SpikeModelStatus.NotDownloaded -> MaterialTheme.colorScheme.onSurfaceVariant
     is SpikeModelStatus.Downloading,
     SpikeModelStatus.Verifying,
+    is SpikeModelStatus.VerifyingProgress,
     SpikeModelStatus.Extracting -> MaterialTheme.colorScheme.primary
     is SpikeModelStatus.ReadyVerified -> MaterialTheme.colorScheme.primary
     is SpikeModelStatus.ReadyUnverified -> MaterialTheme.colorScheme.onSurface
@@ -730,6 +732,7 @@ private fun formatModelStatus(status: SpikeModelStatus): String = when (status) 
         }
     }
     SpikeModelStatus.Verifying -> "verifying"
+    is SpikeModelStatus.VerifyingProgress -> "verifying (${(status.progress * 100).toInt()}%)"
     SpikeModelStatus.Extracting -> "extracting"
     is SpikeModelStatus.ReadyVerified -> "ready (verified ${status.sha256.take(10)})"
     is SpikeModelStatus.ReadyUnverified -> "ready-unverified (pin hash ${status.sha256.take(10)})"

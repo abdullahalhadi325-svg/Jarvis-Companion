@@ -2061,6 +2061,7 @@ private class AppWakeMeasureCoordinator(
                         null, SpikeModelStatus.NotDownloaded -> "Not downloaded (download on Speech Spike)"
                         is SpikeModelStatus.Downloading -> "Downloading..."
                         SpikeModelStatus.Verifying -> "Verifying SHA-256..."
+                        is SpikeModelStatus.VerifyingProgress -> "Verifying SHA-256 (${(st.progress * 100).toInt()}%)..."
                         SpikeModelStatus.Extracting -> "Extracting..."
                         is SpikeModelStatus.ReadyVerified -> "Ready (verified SHA-256)"
                         is SpikeModelStatus.ReadyUnverified -> "Unverified — verified SHA-256 required (use Speech Spike)"
