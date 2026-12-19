@@ -191,6 +191,12 @@ class ModelStorageManager(
         return PersistedModelState.NotDownloaded
     }
 
+    fun deleteModel(id: String): Boolean {
+        val dir = entryDir(id)
+        if (!dir.exists()) return false
+        return dir.deleteRecursively()
+    }
+
     suspend fun downloadModel(
         id: String,
         url: String,

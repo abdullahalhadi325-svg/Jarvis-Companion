@@ -10,10 +10,10 @@ import org.junit.Test
 class FeatureHubAndNavigationTest {
 
     @Test
-    fun bottomTabsExposeExactlyFivePrimaryDestinations() {
-        assertEquals(5, BottomTab.entries.size)
+    fun bottomTabsExposeExactlyFourPrimaryDestinations() {
+        assertEquals(4, BottomTab.entries.size)
         assertEquals(
-            listOf("home", "console", "features", "models", "settings_hub"),
+            listOf("home", "features", "models", "settings_hub"),
             BottomTab.entries.map { it.route },
         )
     }

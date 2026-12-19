@@ -48,6 +48,11 @@ import com.hadi.jarvis.companion.ui.theme.GlassSectionHeader
 import com.hadi.jarvis.companion.ui.theme.JarvisColors
 import com.hadi.jarvis.companion.ui.theme.JarvisSpacing
 
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.shape.RoundedCornerShape
+import com.hadi.jarvis.companion.ui.theme.JarvisRadius
+
 @Composable
 fun ModelsScreen(
     models: List<SpikeModelEntryUi>,
@@ -56,6 +61,10 @@ fun ModelsScreen(
     onImportModel: (String, Uri) -> Unit,
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onActivateModel: (String) -> Unit = {},
+    onDeleteModel: (String) -> Unit = {},
+    onTestModel: (String) -> Unit = {},
+    onDownloadCustomModel: (String, String, String?) -> Unit = { _, _, _ -> },
     brainModels: List<BrainModelEntryUi> = emptyList(),
     profileBanner: DeviceProfileBannerUi? = null,
     onDownloadBrainModel: (String) -> Unit = {},
@@ -70,6 +79,11 @@ fun ModelsScreen(
     var pendingImportModelId by remember { mutableStateOf<String?>(null) }
     var pendingImportIsBrain by remember { mutableStateOf(false) }
     var deleteConfirmModel by remember { mutableStateOf<BrainModelEntryUi?>(null) }
+    var deleteConfirmSpeechRow by remember { mutableStateOf<ModelRowPresentation?>(null) }
+    var customUrlExpanded by remember { mutableStateOf(false) }
+    var customTargetId by remember { mutableStateOf("stt-bn-zipformer") }
+    var customUrl by remember { mutableStateOf("") }
+    var customSha by remember { mutableStateOf("") }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -308,7 +322,101 @@ fun ModelsScreen(
                                 pendingImportIsBrain = false
                                 importLauncher.launch(arrayOf("*/*"))
                             },
+                            onActivate = { onActivateModel(row.id) },
+                            onTest = { onTestModel(row.id) },
+                            onDeleteRequest = { deleteConfirmSpeechRow = row },
                         )
+                    }
+                }
+
+                // Custom Hugging Face / direct URL download
+                item {
+                    GlassSectionHeader(
+                        title = "Custom URL Download (Hugging Face)",
+                        trailing = if (customUrlExpanded) "Hide" else "Expand",
+                        onTrailingClick = { customUrlExpanded = !customUrlExpanded },
+                    )
+                }
+                if (customUrlExpanded) {
+                    item {
+                        GlassCard(modifier = Modifier.testTag("models_custom_url_card")) {
+                            Text(
+                                text = "Paste a direct HTTPS URL (e.g. Hugging Face resolve/main link) for a speech model slot.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            val slots = remember(models) { models.map { it.id } }
+                            if (slots.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    slots.take(3).forEach { slotId ->
+                                        GlassPillButton(
+                                            label = slotId.substringBefore('-').uppercase(),
+                                            selected = customTargetId == slotId,
+                                            onClick = { customTargetId = slotId },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                if (slots.size > 3) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        slots.drop(3).forEach { slotId ->
+                                            GlassPillButton(
+                                                label = slotId.substringBefore('-').uppercase(),
+                                                selected = customTargetId == slotId,
+                                                onClick = { customTargetId = slotId },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedTextField(
+                                value = customUrl,
+                                onValueChange = { customUrl = it },
+                                label = { Text("HTTPS model URL") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(JarvisRadius.md),
+                                modifier = Modifier.fillMaxWidth().testTag("models_custom_url_input"),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = JarvisColors.AccentGold,
+                                    unfocusedBorderColor = JarvisColors.Outline,
+                                    focusedTextColor = JarvisColors.TextPrimary,
+                                    unfocusedTextColor = JarvisColors.TextPrimary,
+                                ),
+                            )
+                            OutlinedTextField(
+                                value = customSha,
+                                onValueChange = { customSha = it },
+                                label = { Text("Expected SHA-256 (optional)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(JarvisRadius.md),
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = JarvisColors.AccentGold,
+                                    unfocusedBorderColor = JarvisColors.Outline,
+                                    focusedTextColor = JarvisColors.TextPrimary,
+                                    unfocusedTextColor = JarvisColors.TextPrimary,
+                                ),
+                            )
+                            GlassPillButton(
+                                label = "Download from URL",
+                                accent = true,
+                                enabled = customUrl.trim().startsWith("https://", ignoreCase = true),
+                                onClick = {
+                                    onDownloadCustomModel(customTargetId, customUrl.trim(), customSha.trim().ifBlank { null })
+                                    customUrl = ""
+                                    customSha = ""
+                                    customUrlExpanded = false
+                                },
+                                modifier = Modifier.fillMaxWidth().testTag("models_custom_url_download"),
+                            )
+                        }
                     }
                 }
 
@@ -341,6 +449,36 @@ fun ModelsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteConfirmModel = null }) {
+                    Text(stringResource(R.string.confirmation_cancel), color = JarvisColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    deleteConfirmSpeechRow?.let { row ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmSpeechRow = null },
+            containerColor = JarvisColors.SurfaceElevated,
+            title = { Text("Delete ${row.displayName}?", color = JarvisColors.TextPrimary) },
+            text = {
+                Text(
+                    "Remove this speech model from local storage? You can download or import it again anytime.",
+                    color = JarvisColors.TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteModel(row.id)
+                        deleteConfirmSpeechRow = null
+                    },
+                    modifier = Modifier.testTag("speech_model_confirm_delete_${row.id}"),
+                ) {
+                    Text(stringResource(R.string.action_delete), color = JarvisColors.Error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmSpeechRow = null }) {
                     Text(stringResource(R.string.confirmation_cancel), color = JarvisColors.TextSecondary)
                 }
             },
@@ -462,9 +600,12 @@ private fun SpeechModelGlassCard(
     row: ModelRowPresentation,
     onDownload: () -> Unit,
     onImport: () -> Unit,
+    onActivate: () -> Unit,
+    onTest: () -> Unit,
+    onDeleteRequest: () -> Unit,
 ) {
     GlassCard(
-        accentBorder = row.tone == ModelRowTone.VERIFIED,
+        accentBorder = row.isActive || row.tone == ModelRowTone.VERIFIED,
         errorBorder = row.tone == ModelRowTone.ERROR,
         modifier = Modifier.testTag("model_row_${row.id}"),
     ) {
@@ -483,10 +624,11 @@ private fun SpeechModelGlassCard(
             } else {
                 GlassIconBadge(
                     icon = JarvisIcons.Voice,
-                    tint = when (row.tone) {
-                        ModelRowTone.VERIFIED -> JarvisColors.StatusActive
-                        ModelRowTone.ERROR -> JarvisColors.Error
-                        ModelRowTone.ACTIVE -> JarvisColors.AccentGold
+                    tint = when {
+                        row.isActive -> JarvisColors.AccentGold
+                        row.tone == ModelRowTone.VERIFIED -> JarvisColors.StatusSafe
+                        row.tone == ModelRowTone.ERROR -> JarvisColors.Error
+                        row.tone == ModelRowTone.ACTIVE -> JarvisColors.AccentGold
                         else -> JarvisColors.TextSecondary
                     },
                 )
@@ -507,15 +649,53 @@ private fun SpeechModelGlassCard(
                     text = row.stateLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = when (row.tone) {
-                        ModelRowTone.VERIFIED -> JarvisColors.StatusActive
+                        ModelRowTone.VERIFIED -> JarvisColors.StatusSafe
+                        ModelRowTone.UNVERIFIED -> JarvisColors.StatusWarning
                         ModelRowTone.ERROR -> JarvisColors.Error
                         else -> JarvisColors.TextMuted
                     },
                     modifier = Modifier.testTag("model_state_${row.id}"),
                 )
             }
+            if (row.isActive) {
+                GlassBadge(text = "Active", color = JarvisColors.AccentGold)
+            }
         }
-        if (row.actionLabel != null || row.showImportAction) {
+        if (row.isReady) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+            ) {
+                if (!row.isActive) {
+                    GlassPillButton(
+                        label = "Use",
+                        accent = true,
+                        onClick = onActivate,
+                        modifier = Modifier.weight(1f).testTag("model_use_${row.id}"),
+                    )
+                } else {
+                    GlassPillButton(
+                        label = "Test",
+                        selected = true,
+                        onClick = onTest,
+                        modifier = Modifier.weight(1f).testTag("model_test_${row.id}"),
+                    )
+                }
+                if (row.showImportAction) {
+                    GlassPillButton(
+                        label = "Replace",
+                        onClick = onImport,
+                        modifier = Modifier.testTag("model_import_${row.id}"),
+                    )
+                }
+                GlassPillButton(
+                    label = stringResource(R.string.action_delete),
+                    danger = true,
+                    onClick = onDeleteRequest,
+                    modifier = Modifier.testTag("model_delete_${row.id}"),
+                )
+            }
+        } else if (row.actionLabel != null || row.showImportAction) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),

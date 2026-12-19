@@ -166,7 +166,7 @@ private fun JarvisApp(
     val mp3ConsoleProvider = appContext as Mp3ConsoleHostProvider
 
     val topLevelRoutes = remember {
-        setOf(ROUTE_HOME, ROUTE_CONSOLE, ROUTE_FEATURES, ROUTE_MODELS, ROUTE_SETTINGS_HUB)
+        setOf(ROUTE_HOME, ROUTE_FEATURES, ROUTE_MODELS, ROUTE_SETTINGS_HUB)
     }
     val showBottomBar = currentRoute in topLevelRoutes
 
@@ -240,7 +240,7 @@ private fun JarvisApp(
                         onDiagnosticsClick = { openRoute(ROUTE_DIAGNOSTICS_HUB) },
                         onSettingsClick = { openTab(BottomTab.SETTINGS) },
                         homeDashboard = hubState.home,
-                        onOpenConsole = { openTab(BottomTab.CONSOLE) },
+                        onOpenConsole = { openRoute(ROUTE_CONSOLE) },
                         onOpenFeature = openFeature,
                         onOpenPermissionWizard = { openRoute(ROUTE_PERMISSION_WIZARD) },
                         onDismissWizardBanner = hubHost::dismissWizardBanner,
@@ -277,6 +277,10 @@ private fun JarvisApp(
                         manifestError = speechState.manifestError,
                         onDownloadModel = speechProvider.speechSpikeHost::downloadModel,
                         onImportModel = speechProvider.speechSpikeHost::importModel,
+                        onActivateModel = speechProvider.speechSpikeHost::activateModel,
+                        onDeleteModel = speechProvider.speechSpikeHost::deleteModel,
+                        onTestModel = speechProvider.speechSpikeHost::testModel,
+                        onDownloadCustomModel = speechProvider.speechSpikeHost::downloadCustomModel,
                         onNavigateBack = { navController.popBackStack() },
                         brainModels = brainModels,
                         profileBanner = profileBanner,
@@ -569,40 +573,31 @@ private fun LiquidGlassBottomBar(
     currentRoute: String,
     onSelectTab: (BottomTab) -> Unit,
 ) {
-    val appearance = LocalJarvisAppearance.current
     val items = remember {
         listOf(
             BottomTab.HOME to JarvisIcons.Home,
-            BottomTab.CONSOLE to JarvisIcons.Console,
             BottomTab.FEATURES to JarvisIcons.Features,
             BottomTab.MODELS to JarvisIcons.Models,
             BottomTab.SETTINGS to JarvisIcons.Settings,
         )
     }
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = JarvisSpacing.md, vertical = JarvisSpacing.sm),
-        contentAlignment = Alignment.Center,
+            .background(JarvisColors.GlassBar),
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(JarvisColors.Outline),
+        )
         Row(
             modifier = Modifier
-                .widthIn(max = 560.dp)
                 .fillMaxWidth()
-                .shadow(16.dp, RoundedCornerShape(JarvisRadius.xl), ambientColor = Color.Black, spotColor = Color.Black)
-                .clip(RoundedCornerShape(JarvisRadius.xl))
-                .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            JarvisColors.GlassBase.copy(alpha = (appearance.effectiveGlassAlpha + 0.24f).coerceAtMost(0.92f)),
-                            JarvisColors.BackgroundDeep.copy(alpha = (appearance.effectiveGlassAlpha + 0.18f).coerceAtMost(0.94f)),
-                        ),
-                    ),
-                )
-                .border(1.dp, JarvisColors.GlassBorder, RoundedCornerShape(JarvisRadius.xl))
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .navigationBarsPadding()
+                .padding(horizontal = JarvisSpacing.sm, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             items.forEach { (tab, icon) ->
@@ -629,41 +624,33 @@ private fun GlassNavTabItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bgBrush = if (selected) {
-        Brush.verticalGradient(
-            listOf(
-                JarvisColors.AccentGold.copy(alpha = 0.22f),
-                JarvisColors.AccentGold.copy(alpha = 0.10f),
-            ),
-        )
-    } else {
-        Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
-    }
     val contentColor = if (selected) JarvisColors.AccentGold else JarvisColors.TextSecondary
     Box(
         modifier = modifier
             .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(JarvisRadius.lg))
-            .background(bgBrush, RoundedCornerShape(JarvisRadius.lg))
-            .border(
-                width = if (selected) 1.dp else 0.dp,
-                color = if (selected) JarvisColors.AccentGold.copy(alpha = 0.35f) else Color.Transparent,
-                shape = RoundedCornerShape(JarvisRadius.lg),
-            )
+            .clip(RoundedCornerShape(JarvisRadius.sm))
             .clickable(onClick = onClick)
             .padding(vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = contentColor,
-                modifier = Modifier.size(20.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (selected) JarvisColors.AccentGoldDim else Color.Transparent)
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = contentColor,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,

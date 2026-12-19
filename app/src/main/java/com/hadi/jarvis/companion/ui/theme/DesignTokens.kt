@@ -13,43 +13,43 @@ import androidx.compose.ui.unit.sp
 import com.hadi.jarvis.companion.R
 
 object JarvisColors {
-    // Near-black obsidian base
-    val Background = Color(0xFF0A0A0B)
-    val BackgroundDeep = Color(0xFF060607)
-    val Surface = Color(0xFF121316)
-    val SurfaceContainer = Color(0xFF191B20)
-    val SurfaceElevated = Color(0xFF23262E)
+    // Clean minimal dark base (ChatGPT/Gemini style — zero glass, zero blur)
+    val Background = Color(0xFF0E0F12)
+    val BackgroundDeep = Color(0xFF0B0C0F)
+    val Surface = Color(0xFF17191E)
+    val SurfaceContainer = Color(0xFF1C1F26)
+    val SurfaceElevated = Color(0xFF22262E)
 
-    // Translucent liquid-glass surface bases
-    val GlassBase = Color(0xFF1B1D23)
-    val GlassBorder = Color(0x28FFFFFF)
-    val GlassBorderStrong = Color(0x3DFFFFFF)
-    val GlassHighlight = Color(0x1CFFFFFF)
-    val GlassBar = Color(0xFF101115)
+    // Solid surface aliases (legacy symbol names retained for compatibility)
+    val GlassBase = Color(0xFF17191E)
+    val GlassBorder = Color(0xFF262A33)
+    val GlassBorderStrong = Color(0xFF333845)
+    val GlassHighlight = Color(0xFF20242C)
+    val GlassBar = Color(0xFF121419)
 
-    // Subtle dark aurora stops (faint, never oily/red)
-    val AuroraSlate = Color(0xFF151926)
-    val AuroraCharcoal = Color(0xFF0D0E12)
-    val AuroraGoldTint = Color(0x1EF2B544)
+    // Flat slate aliases (no aurora blobs)
+    val AuroraSlate = Color(0xFF0E0F12)
+    val AuroraCharcoal = Color(0xFF0E0F12)
+    val AuroraGoldTint = Color(0x14F2B544)
 
-    val Outline = Color(0xFF2A2D36)
-    val OutlineStrong = Color(0xFF424652)
+    val Outline = Color(0xFF262A33)
+    val OutlineStrong = Color(0xFF353B48)
 
     // Orb-matched warm gold accent (preserved verbatim)
     val AccentGold = Color(0xFFF2B544)
     val AccentGoldSoft = Color(0xFFDFC17F)
-    val AccentGoldDim = Color(0x33F2B544)
-    val OnAccent = Color(0xFF0A0A0B)
+    val AccentGoldDim = Color(0x26F2B544)
+    val OnAccent = Color(0xFF0E0F12)
 
-    // Clean semantic status tones (restrained, not neon/lime)
+    // Restrained semantic status tones
     val StatusActive = Color(0xFFF2B544)
-    val StatusSafe = Color(0xFF6BBF9B)
+    val StatusSafe = Color(0xFF5FB892)
     val StatusWarning = Color(0xFFE5A445)
     val StatusInfo = Color(0xFF8AA8D6)
 
-    val TextPrimary = Color(0xFFF8F8FA)
-    val TextSecondary = Color(0xFF9EA2AE)
-    val TextMuted = Color(0xFF727684)
+    val TextPrimary = Color(0xFFF5F6F8)
+    val TextSecondary = Color(0xFFA0A5B2)
+    val TextMuted = Color(0xFF6F7583)
 
     val Error = Color(0xFFEB5757)
     val OnError = Color(0xFFFFFFFF)

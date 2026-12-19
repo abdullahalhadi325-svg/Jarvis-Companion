@@ -26,6 +26,8 @@ data class ModelRowPresentation(
     val actionLabel: String?,
     val actionKind: ModelActionKind,
     val showImportAction: Boolean,
+    val isReady: Boolean = false,
+    val isActive: Boolean = false,
 )
 
 object ModelsPresentation {
@@ -136,6 +138,8 @@ object ModelsPresentation {
                 actionLabel = null,
                 actionKind = ModelActionKind.NONE,
                 showImportAction = false,
+                isReady = true,
+                isActive = entry.isActive,
             )
 
             is SpikeModelStatus.ReadyUnverified -> ModelRowPresentation(
@@ -150,6 +154,8 @@ object ModelsPresentation {
                 actionLabel = null,
                 actionKind = ModelActionKind.NONE,
                 showImportAction = true,
+                isReady = true,
+                isActive = entry.isActive,
             )
 
             is SpikeModelStatus.Failed -> ModelRowPresentation(

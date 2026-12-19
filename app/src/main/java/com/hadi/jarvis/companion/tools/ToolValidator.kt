@@ -156,6 +156,31 @@ class ToolValidator(
                     )
                 }
             }
+
+            ParamSpec.SAFE_TEXT_PARAMS -> {
+                if (proposal.params.isEmpty() || proposal.params.size > 6) {
+                    return ValidationResult.Invalid(
+                        reasonBn = "সঠিক তথ্য (১ থেকে ৬টি প্যারামিটার) প্রয়োজন।",
+                        redactedParams = redacted,
+                    )
+                }
+                val sensitiveMarkers = listOf("password", "passcode", "otp", "pin", "token", "secret", "credential")
+                for ((k, v) in proposal.params) {
+                    val lk = k.lowercase()
+                    if (sensitiveMarkers.any { lk.contains(it) }) {
+                        return ValidationResult.Invalid(
+                            reasonBn = "গোপন তথ্য (OTP/পাসওয়ার্ড/PIN) প্যারামিটার হিসেবে পাঠানো নিষিদ্ধ।",
+                            redactedParams = redacted,
+                        )
+                    }
+                    if (v.length > 500) {
+                        return ValidationResult.Invalid(
+                            reasonBn = "প্যারামিটারের দৈর্ঘ্য অনুমোদিত সীমার বাইরে।",
+                            redactedParams = redacted,
+                        )
+                    }
+                }
+            }
         }
 
         val effectiveDef = if (effectiveFence != definition.fence) {

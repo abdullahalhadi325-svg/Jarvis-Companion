@@ -35,9 +35,38 @@ object FrozenToolSpec {
     )
 }
 
+object ExpandedToolSpec {
+    // Yellow (CONFIRM) tools
+    const val TOOL_CREATE_REMINDER = "create_reminder"
+    const val TOOL_CREATE_EVENT = "create_event"
+    const val TOOL_SEND_MESSAGE = "send_message"
+    const val TOOL_CALL_CONTACT = "call_contact"
+    const val TOOL_TOGGLE_SETTING = "toggle_setting"
+    const val TOOL_CONTROL_SCREEN = "control_screen"
+
+    // Red (RED — always owner finger TAP approval) tools
+    const val TOOL_DELETE_PERMANENTLY = "delete_permanently"
+    const val TOOL_PAYMENT_REQUEST = "payment_request"
+
+    val YELLOW_TOOLS: Set<String> = linkedSetOf(
+        TOOL_CREATE_REMINDER,
+        TOOL_CREATE_EVENT,
+        TOOL_SEND_MESSAGE,
+        TOOL_CALL_CONTACT,
+        TOOL_TOGGLE_SETTING,
+        TOOL_CONTROL_SCREEN,
+    )
+
+    val RED_TOOLS: Set<String> = linkedSetOf(
+        TOOL_DELETE_PERMANENTLY,
+        TOOL_PAYMENT_REQUEST,
+    )
+}
+
 enum class ParamSpec {
     NO_PARAMS,
     SINGLE_APP_KEY,
+    SAFE_TEXT_PARAMS,
 }
 
 enum class LockBehavior {

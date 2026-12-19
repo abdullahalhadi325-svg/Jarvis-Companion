@@ -55,6 +55,14 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.hadi.jarvis.companion.ui.theme.GlassBadge
 import com.hadi.jarvis.companion.ui.theme.GlassCard
@@ -157,8 +165,8 @@ fun SettingsHubScreen(
                 contentPadding = PaddingValues(bottom = if (showBackButton) 32.dp else 110.dp),
                 verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             ) {
-                // Appearance & Motion
-                item { GlassSectionHeader(title = "Appearance & Liquid Glass") }
+                // Appearance & Motion (minimal solid surfaces — no glass blur)
+                item { GlassSectionHeader(title = "Appearance & Motion") }
                 item {
                     GlassCard(accentBorder = true) {
                         Text(
@@ -172,22 +180,6 @@ fun SettingsHubScreen(
                                 onUpdateAppearance(it, settingsState.glassOpacity, settingsState.motionEnabled)
                             },
                             valueRange = 0.4f..1.2f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = JarvisColors.AccentGold,
-                                activeTrackColor = JarvisColors.AccentGold,
-                            ),
-                        )
-                        Text(
-                            text = "Glass opacity (${(settingsState.glassOpacity * 100).toInt()}%)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = JarvisColors.TextSecondary,
-                        )
-                        Slider(
-                            value = settingsState.glassOpacity,
-                            onValueChange = {
-                                onUpdateAppearance(settingsState.accentIntensity, it, settingsState.motionEnabled)
-                            },
-                            valueRange = 0.28f..0.92f,
                             colors = SliderDefaults.colors(
                                 thumbColor = JarvisColors.AccentGold,
                                 activeTrackColor = JarvisColors.AccentGold,
@@ -482,6 +474,30 @@ fun PermissionWizardScreen(
     modifier: Modifier = Modifier,
 ) {
     val steps by host.steps.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var pendingFallbackStepId by remember { mutableStateOf<String?>(null) }
+
+    val runtimePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val fallbackId = pendingFallbackStepId
+        pendingFallbackStepId = null
+        host.refresh()
+        if (!granted && fallbackId != null) {
+            host.openStepSettings(fallbackId)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, host) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                host.refresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -532,7 +548,12 @@ fun PermissionWizardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(step.title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                            Text(
+                                step.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
                             Text(
                                 step.statusLabel,
                                 style = MaterialTheme.typography.labelMedium,
@@ -543,7 +564,21 @@ fun PermissionWizardScreen(
                         Text(step.settingsHint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (!step.isGranted) {
                             OutlinedButton(
-                                onClick = { host.openStepSettings(step.id) },
+                                onClick = {
+                                    val runtimePerm = when (step.id) {
+                                        "MICROPHONE" -> Manifest.permission.RECORD_AUDIO
+                                        "NOTIFICATIONS" -> if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null
+                                        "ACTIVITY_RECOGNITION" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Manifest.permission.ACTIVITY_RECOGNITION else null
+                                        "LOCATION_OPTIONAL" -> Manifest.permission.ACCESS_FINE_LOCATION
+                                        else -> null
+                                    }
+                                    if (runtimePerm != null) {
+                                        pendingFallbackStepId = step.id
+                                        runtimePermissionLauncher.launch(runtimePerm)
+                                    } else {
+                                        host.openStepSettings(step.id)
+                                    }
+                                },
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("wizard_action_${step.id.lowercase()}"),

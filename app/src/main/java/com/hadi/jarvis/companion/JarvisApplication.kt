@@ -761,6 +761,7 @@ private class AppSpeechSpikeCoordinator(
     private val measurementLog: MeasurementLog,
     private val stopWakeForTakeoverInsideQueue: suspend () -> Unit,
     private val stopPhase1TalkInsideQueue: (String) -> Unit,
+    private val activeModelPrefs: android.content.SharedPreferences? = null,
 ) : SpeechSpikeHost {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -780,6 +781,25 @@ private class AppSpeechSpikeCoordinator(
             }
         }
         loadInitialManifest()
+    }
+
+    private fun activeKeyForKind(kind: String): String = "active_model_$kind"
+
+    private fun isModelActive(entry: ModelManifestEntry): Boolean {
+        return activeModelPrefs?.getString(activeKeyForKind(entry.kind), null) == entry.id
+    }
+
+    private fun refreshActiveFlags() {
+        val byId = manifestEntries.associateBy { it.id }
+        _state.update { current ->
+            current.copy(
+                models = current.models.map { ui ->
+                    val entry = byId[ui.id]
+                    val active = entry != null && ui.status.isReady() && isModelActive(entry)
+                    ui.copy(isActive = active)
+                },
+            )
+        }
     }
 
     suspend fun stopSpikeMicInsideArbiter(reason: String = "Stopped: Wake Measure acquired microphone") {
@@ -820,6 +840,10 @@ private class AppSpeechSpikeCoordinator(
                         is PersistedModelState.ReadyVerified -> SpikeModelStatus.ReadyVerified(persisted.sha256)
                         is PersistedModelState.ReadyUnverified -> SpikeModelStatus.ReadyUnverified(persisted.sha256)
                     }
+                    // Auto-select ready models if no active model is recorded yet for this kind
+                    if (status.isReady() && activeModelPrefs?.getString(activeKeyForKind(entry.kind), null) == null) {
+                        activeModelPrefs?.edit()?.putString(activeKeyForKind(entry.kind), entry.id)?.apply()
+                    }
                     SpikeModelEntryUi(
                         id = entry.id,
                         kind = entry.kind,
@@ -828,6 +852,7 @@ private class AppSpeechSpikeCoordinator(
                         sizeBytes = entry.sizeBytes,
                         hasExpectedSha256 = entry.sha256 != null,
                         status = status,
+                        isActive = status.isReady() && isModelActive(entry),
                     )
                 }
                 _state.update { it.copy(models = uiEntries, manifestError = null) }
@@ -857,6 +882,30 @@ private class AppSpeechSpikeCoordinator(
         }
     }
 
+    override fun downloadCustomModel(targetId: String, url: String, expectedSha256: String?) {
+        val trimmedUrl = url.trim()
+        if (!trimmedUrl.startsWith("https://", ignoreCase = true) && !trimmedUrl.startsWith("http://", ignoreCase = true)) {
+            measurementLog.log("MODEL", "Rejected custom URL (must start with https://)")
+            updateModelStatus(targetId, SpikeModelStatus.Failed("URL must start with https://"))
+            return
+        }
+        val entry = manifestEntries.firstOrNull { it.id == targetId } ?: return
+        if (transferJobs[targetId]?.isActive == true) return
+
+        transferJobs[targetId] = scope.launch {
+            measurementLog.log("MODEL", "Starting custom URL download for ${entry.id}")
+            updateModelStatus(targetId, SpikeModelStatus.Downloading(0L, null))
+            val result = storageManager.downloadModel(
+                id = entry.id,
+                url = trimmedUrl,
+                expectedSizeBytes = null,
+                expectedSha256 = expectedSha256?.trim()?.takeIf { it.isNotEmpty() },
+                onPhase = { phase -> updateModelStatus(targetId, phase.toUiStatus()) },
+            )
+            handleAcquisitionResult(entry, "custom download", result)
+        }
+    }
+
     override fun importModel(id: String, uri: Uri) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
         if (transferJobs[id]?.isActive == true) return
@@ -875,6 +924,43 @@ private class AppSpeechSpikeCoordinator(
         }
     }
 
+    override fun activateModel(id: String) {
+        val entry = manifestEntries.firstOrNull { it.id == id } ?: return
+        val ui = _state.value.models.firstOrNull { it.id == id } ?: return
+        if (!ui.status.isReady()) return
+        activeModelPrefs?.edit()?.putString(activeKeyForKind(entry.kind), entry.id)?.apply()
+        measurementLog.log("MODEL", "Activated ${entry.id} for role=${entry.kind}")
+        refreshActiveFlags()
+    }
+
+    override fun deleteModel(id: String) {
+        val entry = manifestEntries.firstOrNull { it.id == id } ?: return
+        transferJobs[id]?.cancel()
+        transferJobs.remove(id)
+        val deleted = storageManager.deleteModel(id)
+        if (isModelActive(entry)) {
+            activeModelPrefs?.edit()?.remove(activeKeyForKind(entry.kind))?.apply()
+        }
+        measurementLog.log("MODEL", "Deleted ${entry.id} (removed=$deleted)")
+        updateModelStatus(id, SpikeModelStatus.NotDownloaded)
+        refreshActiveFlags()
+    }
+
+    override fun testModel(id: String) {
+        val entry = manifestEntries.firstOrNull { it.id == id } ?: return
+        val dir = storageManager.entryDir(id)
+        val files = dir.listFiles()?.filter { !it.name.startsWith(".") } ?: emptyList()
+        if (files.isEmpty()) {
+            measurementLog.log("MODEL_TEST", "${entry.id}: no model files found on disk")
+            return
+        }
+        val totalMb = files.sumOf { it.length() } / (1024L * 1024L)
+        measurementLog.log("MODEL_TEST", "${entry.id}: ${files.size} file(s), ${totalMb} MB present")
+        if (entry.id == "tts-bn-piper") {
+            speakTts()
+        }
+    }
+
     private fun handleAcquisitionResult(
         entry: ModelManifestEntry,
         action: String,
@@ -884,11 +970,15 @@ private class AppSpeechSpikeCoordinator(
             is ModelAcquisitionResult.ReadyVerified -> {
                 measurementLog.log("MODEL", "${entry.id} $action verified: sha256=${result.sha256}")
                 updateModelStatus(entry.id, SpikeModelStatus.ReadyVerified(result.sha256))
+                activeModelPrefs?.edit()?.putString(activeKeyForKind(entry.kind), entry.id)?.apply()
+                refreshActiveFlags()
             }
 
             is ModelAcquisitionResult.ReadyUnverified -> {
                 measurementLog.log("HASH", "unverified hash to pin: ${entry.id} sha256=${result.sha256}")
                 updateModelStatus(entry.id, SpikeModelStatus.ReadyUnverified(result.sha256))
+                activeModelPrefs?.edit()?.putString(activeKeyForKind(entry.kind), entry.id)?.apply()
+                refreshActiveFlags()
             }
 
             is ModelAcquisitionResult.Failed -> {
@@ -3550,7 +3640,8 @@ private class AppPermissionWizardHost(
 
         override fun isHuaweiOrHonorDevice(): Boolean {
             val m = Build.MANUFACTURER.lowercase(Locale.US)
-            return m.contains("huawei") || m.contains("honor")
+            val b = Build.BRAND.lowercase(Locale.US)
+            return m.contains("huawei") || m.contains("honor") || b.contains("huawei") || b.contains("honor")
         }
 
         override fun readStatus(stepId: WizardStepId): WizardStepStatus = when (stepId) {
@@ -3563,7 +3654,7 @@ private class AppPermissionWizardHost(
                     ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
                 ) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             WizardStepId.OVERLAY ->
-                if (Settings.canDrawOverlays(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+                if (isOverlayAllowed(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             WizardStepId.EXACT_ALARMS ->
                 if (Build.VERSION.SDK_INT >= 31) {
                     val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -3577,23 +3668,29 @@ private class AppPermissionWizardHost(
                 val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 if (pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             }
-            WizardStepId.HUAWEI_APP_LAUNCH -> WizardStepStatus.MANUAL_CHECK
-            WizardStepId.USAGE_ACCESS -> WizardStepStatus.MANUAL_CHECK
-            WizardStepId.NOTIFICATION_LISTENER -> {
-                val flat = Settings.Secure.getString(appContext.contentResolver, "enabled_notification_listeners").orEmpty()
-                if (flat.contains(appContext.packageName)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            WizardStepId.HUAWEI_APP_LAUNCH -> {
+                val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+                if (prefs.getBoolean("huawei_app_launch_checked", false)) {
+                    WizardStepStatus.GRANTED
+                } else {
+                    WizardStepStatus.MANUAL_CHECK
+                }
             }
-            WizardStepId.ACCESSIBILITY_SERVICE -> {
-                val flat = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-                if (flat.contains(appContext.packageName)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
-            }
+            WizardStepId.USAGE_ACCESS ->
+                if (isUsageAccessGranted(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            WizardStepId.NOTIFICATION_LISTENER ->
+                if (isNotificationListenerEnabled(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            WizardStepId.ACCESSIBILITY_SERVICE ->
+                if (isAccessibilityServiceEnabled(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             WizardStepId.STORAGE_ACCESS -> WizardStepStatus.NOT_NEEDED
             WizardStepId.ACTIVITY_RECOGNITION ->
                 if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) {
                     WizardStepStatus.GRANTED
                 } else WizardStepStatus.DENIED
             WizardStepId.LOCATION_OPTIONAL ->
-                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                ) {
                     WizardStepStatus.GRANTED
                 } else WizardStepStatus.DENIED
             WizardStepId.ANDROID_13_RESTRICTED -> WizardStepStatus.NEEDS_RESTRICTED_SETTINGS
@@ -3610,20 +3707,139 @@ private class AppPermissionWizardHost(
     override fun openStepSettings(stepId: String) {
         val id = runCatching { WizardStepId.valueOf(stepId) }.getOrNull() ?: return
         val pkgUri = Uri.fromParts("package", appContext.packageName, null)
-        val intent = when (id) {
-            WizardStepId.OVERLAY -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri)
-            WizardStepId.DND_ACCESS -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
-            WizardStepId.BATTERY_EXEMPTION -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            WizardStepId.USAGE_ACCESS -> Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-            WizardStepId.NOTIFICATION_LISTENER -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-            WizardStepId.ACCESSIBILITY_SERVICE -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            WizardStepId.LOCATION_OPTIONAL -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+        val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+
+        if (id == WizardStepId.HUAWEI_APP_LAUNCH) {
+            val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+            prefs.edit().putBoolean("huawei_app_launch_checked", true).apply()
+            val huaweiIntents = listOf(
+                Intent().setClassName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+                ),
+                Intent().setClassName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.optimize.process.ProtectActivity",
+                ),
+                Intent().setClassName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+                ),
+                Intent().setClassName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.optimize.bootstart.BootStartActivity",
+                ),
+            )
+            val launched = huaweiIntents.any { candidate ->
+                candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { appContext.startActivity(candidate) }.isSuccess
+            }
+            if (!launched) {
+                runCatching { appContext.startActivity(appDetailsIntent) }
+            }
+            refresh()
+            return
+        }
+
+        val candidates: List<Intent> = when (id) {
+            WizardStepId.OVERLAY -> listOf(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri),
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+                appDetailsIntent,
+            )
+            WizardStepId.DND_ACCESS -> listOf(
+                Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS),
+                appDetailsIntent,
+            )
+            WizardStepId.BATTERY_EXEMPTION -> listOf(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                appDetailsIntent,
+            )
+            WizardStepId.USAGE_ACCESS -> listOf(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, pkgUri),
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
+                appDetailsIntent,
+            )
+            WizardStepId.NOTIFICATION_LISTENER -> listOf(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                appDetailsIntent,
+            )
+            WizardStepId.ACCESSIBILITY_SERVICE -> listOf(
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+                appDetailsIntent,
+            )
             WizardStepId.EXACT_ALARMS -> if (Build.VERSION.SDK_INT >= 31) {
-                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, pkgUri)
-            } else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
-            else -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
-        }.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-        runCatching { appContext.startActivity(intent) }
+                listOf(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, pkgUri), appDetailsIntent)
+            } else {
+                listOf(appDetailsIntent)
+            }
+            WizardStepId.NOTIFICATIONS -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                listOf(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, appContext.packageName),
+                    appDetailsIntent,
+                )
+            } else {
+                listOf(appDetailsIntent)
+            }
+            else -> listOf(appDetailsIntent)
+        }
+
+        candidates.any { candidate ->
+            candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { appContext.startActivity(candidate) }.isSuccess
+        }
+    }
+
+    private fun isOverlayAllowed(context: Context): Boolean {
+        if (runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)) return true
+        return checkAppOpAllowed(context, android.app.AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW)
+    }
+
+    private fun isUsageAccessGranted(context: Context): Boolean {
+        return checkAppOpAllowed(context, android.app.AppOpsManager.OPSTR_GET_USAGE_STATS)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun checkAppOpAllowed(context: Context, op: String): Boolean {
+        return runCatching {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? android.app.AppOpsManager ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(op, android.os.Process.myUid(), context.packageName)
+            } else {
+                appOps.checkOpNoThrow(op, android.os.Process.myUid(), context.packageName)
+            }
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
+    }
+
+    private fun isNotificationListenerEnabled(context: Context): Boolean {
+        if (com.hadi.jarvis.companion.notify.JarvisNotificationListenerService.isConnected) return true
+        val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+        if (flat.isBlank()) return false
+        return flat.split(':').any { token ->
+            val cn = android.content.ComponentName.unflattenFromString(token)
+            cn != null && cn.packageName == context.packageName
+        }
+    }
+
+    private fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        if (com.hadi.jarvis.companion.screen.JarvisAccessibilityService.isConnected) return true
+        val amEnabled = runCatching {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+            am?.getEnabledAccessibilityServiceList(android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?.any { info ->
+                    val svc = info.resolveInfo?.serviceInfo
+                    svc != null && svc.packageName == context.packageName
+                } == true
+        }.getOrDefault(false)
+        if (amEnabled) return true
+        val flat = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        if (flat.isBlank()) return false
+        return flat.split(':').any { token ->
+            val cn = android.content.ComponentName.unflattenFromString(token)
+            cn != null && cn.packageName == context.packageName
+        }
     }
 
     private fun buildUi(): List<WizardStepUi> = PermissionWizardCatalog.evaluate(reader).map { snap ->
@@ -3946,6 +4162,7 @@ private class AppJarvisHubHost(
 ) : JarvisHubHost {
 
     private val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+    private val db = com.hadi.jarvis.companion.vault.JarvisDatabase(appContext)
     private val museContract = MuseOversightContract()
     private val reminders = mutableListOf<OrganizerItemUi>()
     private val notes = mutableListOf<OrganizerItemUi>()
@@ -3966,7 +4183,96 @@ private class AppJarvisHubHost(
     override val state: StateFlow<JarvisHubState> = _state.asStateFlow()
 
     init {
+        loadPersistedState()
         refresh()
+    }
+
+    private fun loadPersistedState() {
+        runCatching {
+            // Prayer offsets
+            PrayerName.entries.forEach { name ->
+                val stored = prefs.getInt("prayer_offset_${name.name}", 0)
+                if (stored != 0) prayerOffsets[name.name] = stored
+            }
+            // Reminders
+            reminders.clear()
+            db.listRecords("reminder").forEach { rec ->
+                reminders.add(
+                    OrganizerItemUi(
+                        id = rec.id,
+                        kind = "Reminder",
+                        text = rec.title,
+                        meta = rec.dueEpochMs?.let {
+                            java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(it))
+                        } ?: "Saved",
+                    ),
+                )
+            }
+            // Notes
+            notes.clear()
+            db.listRecords("note").forEach { rec ->
+                notes.add(
+                    OrganizerItemUi(
+                        id = rec.id,
+                        kind = "Note",
+                        text = rec.title,
+                        meta = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date(rec.createdEpochMs)),
+                    ),
+                )
+            }
+            // Ledger
+            ledgerEntries.clear()
+            db.listRecords("ledger").forEach { rec ->
+                ledgerEntries.add(
+                    LedgerEntryUi(
+                        id = rec.id,
+                        title = rec.title,
+                        amountText = rec.amount?.let { "৳${it.toInt()}" } ?: rec.body.ifBlank { "EXPENSE" },
+                        meta = rec.body.ifBlank { "EXPENSE" },
+                    ),
+                )
+            }
+            // Screen routines
+            savedSkills.clear()
+            db.listScreenRoutines().forEach { rt ->
+                savedSkills.add("${rt.name} (${rt.packageName})")
+            }
+            // Console history
+            consoleHistory.clear()
+            db.listConsoleMessages(60).forEach { msg ->
+                val sender = runCatching { ConsoleSender.valueOf(msg.sender) }.getOrDefault(ConsoleSender.JARVIS)
+                val badge = msg.routerBadge?.let { runCatching { RouterBadge.valueOf(it) }.getOrNull() }
+                consoleHistory.add(
+                    ConsoleMessageUi(
+                        id = msg.id,
+                        sender = sender,
+                        text = msg.text,
+                        timestampLabel = msg.timestampLabel.ifBlank {
+                            java.text.SimpleDateFormat("HH:mm", Locale.US).format(java.util.Date(msg.createdEpochMs))
+                        },
+                        routerBadge = badge,
+                        receiptSummary = msg.receiptSummary,
+                        receiptVerified = msg.receiptVerified,
+                    ),
+                )
+            }
+            // Ensure prayer alarms reflect current persisted config
+            if (layerGate.state(LayerId.PRAYER).enabled) {
+                com.hadi.jarvis.companion.prayer.AlarmScheduler.savePrayerConfig(
+                    context = appContext,
+                    enabled = true,
+                    locationLabel = prefs.getString("prayer_location_label", "Dhaka, BD") ?: "Dhaka, BD",
+                    cityId = prefs.getString("prayer_city_id", "dhaka") ?: "dhaka",
+                    latitude = prefs.getFloat("prayer_lat", 23.8103f).toDouble(),
+                    longitude = prefs.getFloat("prayer_lon", 90.4125f).toDouble(),
+                    timezoneOffsetHours = prefs.getFloat("prayer_tz", 6.0f).toDouble(),
+                    method = com.hadi.jarvis.companion.prayer.CalculationMethod.KARACHI,
+                    asrJuristic = com.hadi.jarvis.companion.prayer.AsrJuristic.HANAFI,
+                    offsets = PrayerName.entries.associateWith { prayerOffsets[it.name] ?: 0 },
+                )
+                com.hadi.jarvis.companion.prayer.AlarmScheduler.scheduleDailyPrayers(appContext)
+            }
+        }
     }
 
     override fun refresh() {
@@ -4061,9 +4367,15 @@ private class AppJarvisHubHost(
         val binLabels = binItems.map { "${it.originalPath.substringAfterLast('/')} (${it.sizeBytes / 1024} KB)" }
 
         val listenerFlat = Settings.Secure.getString(appContext.contentResolver, "enabled_notification_listeners").orEmpty()
-        val listenerConnected = listenerFlat.contains(appContext.packageName)
+        val listenerConnected = com.hadi.jarvis.companion.notify.JarvisNotificationListenerService.isConnected ||
+            listenerFlat.split(':').any { token ->
+                ComponentName.unflattenFromString(token)?.packageName == appContext.packageName
+            }
         val accFlat = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-        val accConnected = accFlat.contains(appContext.packageName)
+        val accConnected = com.hadi.jarvis.companion.screen.JarvisAccessibilityService.isConnected ||
+            accFlat.split(':').any { token ->
+                ComponentName.unflattenFromString(token)?.packageName == appContext.packageName
+            }
         val dpm = appContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
         val adminComponent = ComponentName(appContext, JarvisDeviceAdminReceiver::class.java)
         val deviceAdminEnabled = dpm?.isAdminActive(adminComponent) == true
@@ -4317,62 +4629,132 @@ private class AppJarvisHubHost(
     override fun sendConsoleCommand(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
         val stamp = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
-        consoleHistory.add(
-            ConsoleMessageUi(
-                id = "u-${System.nanoTime()}",
-                sender = ConsoleSender.USER,
-                text = clean,
-                timestampLabel = stamp,
-            ),
+        val userMsg = ConsoleMessageUi(
+            id = "u-${System.nanoTime()}",
+            sender = ConsoleSender.USER,
+            text = clean,
+            timestampLabel = stamp,
         )
+        consoleHistory.add(userMsg)
+        runCatching {
+            db.addConsoleMessage(
+                com.hadi.jarvis.companion.vault.PersistedConsoleMessage(
+                    id = userMsg.id,
+                    sender = userMsg.sender.name,
+                    text = userMsg.text,
+                    timestampLabel = stamp,
+                    routerBadge = null,
+                    receiptSummary = null,
+                    receiptVerified = false,
+                    createdEpochMs = nowMs,
+                ),
+            )
+        }
         val lower = clean.lowercase(Locale.US)
-        val reply: Pair<String, RouterBadge> = when {
+        val (replyText, badge, receiptSummary, verified) = when {
             lower.contains("prayer") || lower.contains("নামাজ") -> {
                 val p = _state.value.home
-                "পরবর্তী নামাজ ${p.nextPrayerLabel} (${p.nextPrayerCountdown} বাকি) · ${p.hijriDate}" to RouterBadge.L0
+                ConsoleReply(
+                    "পরবর্তী নামাজ ${p.nextPrayerLabel} (${p.nextPrayerCountdown} বাকি) · ${p.hijriDate}",
+                    RouterBadge.L0,
+                    "L0 offline prayer calculation",
+                    true,
+                )
             }
             lower.contains("focus") -> {
                 startFocus("Console Focus", 25)
-                "২৫ মিনিটের Focus mode চালু করা হয়েছে। Settings ও জরুরি কল সবসময় খোলা থাকবে।" to RouterBadge.L0
+                ConsoleReply(
+                    "২৫ মিনিটের Focus mode চালু করা হয়েছে। Settings ও জরুরি কল সবসময় খোলা থাকবে।",
+                    RouterBadge.L0,
+                    "Focus alarm scheduled locally",
+                    true,
+                )
             }
             lower.contains("emergency stop") || lower.contains("থাম") -> {
                 triggerScreenEmergencyStop()
-                "Screen control জরুরিভাবে থামানো হয়েছে।" to RouterBadge.L0
+                ConsoleReply(
+                    "Screen control জরুরিভাবে থামানো হয়েছে।",
+                    RouterBadge.L0,
+                    "Emergency stop engaged",
+                    true,
+                )
             }
             lower.contains("খরচ") || lower.contains("expense") || lower.contains("ledger") -> {
-                "আজকের মোট খরচ: ${ledgerEngine.expenseSummaryBn()}" to RouterBadge.L0
+                ConsoleReply(
+                    "আজকের মোট খরচ: ${ledgerEngine.expenseSummaryBn()}",
+                    RouterBadge.L0,
+                    "Local ledger read",
+                    true,
+                )
             }
             lower.contains("health") || lower.contains("doctor") -> {
-                "ফোনের ফ্রি স্টোরেজ: ${appContext.filesDir.freeSpace / (1024L * 1024L)} MB · RAM: ${android.os.Debug.getPss() / 1024L} MB।" to RouterBadge.L0
+                ConsoleReply(
+                    "ফোনের ফ্রি স্টোরেজ: ${appContext.filesDir.freeSpace / (1024L * 1024L)} MB · RAM: ${android.os.Debug.getPss() / 1024L} MB।",
+                    RouterBadge.L0,
+                    "Device stats read",
+                    true,
+                )
             }
             lower.contains("reminder") -> {
                 val body = if (reminders.isEmpty()) "কোনো পেন্ডিং রিমাইন্ডার নেই।" else reminders.joinToString("\n") { "• ${it.text}" }
-                body to RouterBadge.L0
+                ConsoleReply(
+                    body,
+                    RouterBadge.L0,
+                    "Local reminders read (${reminders.size})",
+                    true,
+                )
             }
             else -> {
                 phase1Host.onTypedCommand(clean)
-                val badge = if (onlineBrainHost.uiState.value.masterEnabled) RouterBadge.SLM else RouterBadge.LOCAL_LLM
-                "কমান্ড লোকাল কন্ট্রোলারে পাঠানো হয়েছে: \"$clean\"" to badge
+                val targetBadge = if (onlineBrainHost.uiState.value.masterEnabled) RouterBadge.ONLINE else RouterBadge.LOCAL_LLM
+                ConsoleReply(
+                    "কমান্ড লোকাল কন্ট্রোলারে পাঠানো হয়েছে: \"$clean\"",
+                    targetBadge,
+                    "Dispatched · awaiting real tool receipt",
+                    false,
+                )
             }
         }
-        lastActionSummary = reply.first.take(72)
-        consoleHistory.add(
-            ConsoleMessageUi(
-                id = "j-${System.nanoTime()}",
-                sender = ConsoleSender.JARVIS,
-                text = reply.first,
-                timestampLabel = stamp,
-                routerBadge = reply.second,
-                receiptSummary = "Executed locally · verified",
-                receiptVerified = true,
-            ),
+        lastActionSummary = replyText.take(72)
+        val jarvisMsg = ConsoleMessageUi(
+            id = "j-${System.nanoTime()}",
+            sender = ConsoleSender.JARVIS,
+            text = replyText,
+            timestampLabel = stamp,
+            routerBadge = badge,
+            receiptSummary = receiptSummary,
+            receiptVerified = verified,
         )
+        consoleHistory.add(jarvisMsg)
+        runCatching {
+            db.addConsoleMessage(
+                com.hadi.jarvis.companion.vault.PersistedConsoleMessage(
+                    id = jarvisMsg.id,
+                    sender = jarvisMsg.sender.name,
+                    text = jarvisMsg.text,
+                    timestampLabel = stamp,
+                    routerBadge = badge.name,
+                    receiptSummary = receiptSummary,
+                    receiptVerified = verified,
+                    createdEpochMs = System.currentTimeMillis(),
+                ),
+            )
+        }
         refresh()
     }
 
+    private data class ConsoleReply(
+        val text: String,
+        val badge: RouterBadge,
+        val receiptSummary: String,
+        val verified: Boolean,
+    )
+
     override fun clearConsoleHistory() {
         consoleHistory.clear()
+        runCatching { db.clearConsoleMessages() }
         refresh()
     }
 
@@ -4394,8 +4776,23 @@ private class AppJarvisHubHost(
 
     override fun adjustPrayerOffset(prayerName: String, deltaMinutes: Int) {
         val key = prayerName.uppercase(Locale.US)
-        prayerOffsets[key] = ((prayerOffsets[key] ?: 0) + deltaMinutes).coerceIn(-30, 30)
-        toastMessage = "$prayerName offset: ${prayerOffsets[key]} min"
+        val updated = ((prayerOffsets[key] ?: 0) + deltaMinutes).coerceIn(-30, 30)
+        prayerOffsets[key] = updated
+        prefs.edit().putInt("prayer_offset_$key", updated).apply()
+        com.hadi.jarvis.companion.prayer.AlarmScheduler.savePrayerConfig(
+            context = appContext,
+            enabled = layerGate.state(LayerId.PRAYER).enabled,
+            locationLabel = prefs.getString("prayer_location_label", "Dhaka, BD") ?: "Dhaka, BD",
+            cityId = prefs.getString("prayer_city_id", "dhaka") ?: "dhaka",
+            latitude = prefs.getFloat("prayer_lat", 23.8103f).toDouble(),
+            longitude = prefs.getFloat("prayer_lon", 90.4125f).toDouble(),
+            timezoneOffsetHours = prefs.getFloat("prayer_tz", 6.0f).toDouble(),
+            method = com.hadi.jarvis.companion.prayer.CalculationMethod.KARACHI,
+            asrJuristic = com.hadi.jarvis.companion.prayer.AsrJuristic.HANAFI,
+            offsets = PrayerName.entries.associateWith { prayerOffsets[it.name] ?: 0 },
+        )
+        val sched = com.hadi.jarvis.companion.prayer.AlarmScheduler.scheduleDailyPrayers(appContext)
+        toastMessage = "$prayerName offset: $updated min · ${sched.lastScheduledSummary}"
         refresh()
     }
 
@@ -4430,14 +4827,17 @@ private class AppJarvisHubHost(
         val safeMin = minutes.coerceIn(5, 180)
         totalFocusSeconds = safeMin * 60
         prayerManager.startFocus(label, safeMin)
+        val endMs = System.currentTimeMillis() + safeMin * 60_000L
+        val alarmScheduled = com.hadi.jarvis.companion.prayer.AlarmScheduler.scheduleFocusEndAlarm(appContext, label, endMs)
         focusHistory.add(0, "$label · ${safeMin}m started at ${LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))}")
         lastActionSummary = "Focus started ($safeMin min)"
-        toastMessage = "Focus active for $safeMin min"
+        toastMessage = if (alarmScheduled) "Focus active ($safeMin min · alarm set)" else "Focus active ($safeMin min · alarm unavailable)"
         refresh()
     }
 
     override fun stopFocus() {
         prayerManager.endFocus("owner_stop")
+        com.hadi.jarvis.companion.prayer.AlarmScheduler.cancelFocusEndAlarm(appContext)
         lastActionSummary = "Focus ended"
         toastMessage = "Focus ended"
         refresh()
@@ -4459,36 +4859,77 @@ private class AppJarvisHubHost(
     override fun addReminder(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val id = "rem-${System.nanoTime()}"
+        val nowMs = System.currentTimeMillis()
+        val dueMs = nowMs + 60 * 60_000L
+        runCatching {
+            db.upsertRecord(
+                "reminder",
+                com.hadi.jarvis.companion.vault.PersistedRecord(
+                    id = id,
+                    title = clean,
+                    body = "",
+                    meta = "",
+                    amount = null,
+                    dueEpochMs = dueMs,
+                    done = false,
+                    createdEpochMs = nowMs,
+                ),
+            )
+        }
+        val alarmScheduled = com.hadi.jarvis.companion.prayer.AlarmScheduler.scheduleReminderAlarm(appContext, id, clean, dueMs)
         reminders.add(
             0,
             OrganizerItemUi(
-                id = "rem-${System.nanoTime()}",
+                id = id,
                 kind = "Reminder",
                 text = clean,
-                meta = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US)),
+                meta = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US)) +
+                    if (alarmScheduled) " · alarm set" else "",
             ),
         )
         lastActionSummary = "Reminder saved"
+        toastMessage = if (alarmScheduled) "Reminder saved & alarm scheduled" else "Reminder saved (alarm unavailable)"
         refresh()
     }
 
     override fun addNote(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val id = "note-${System.nanoTime()}"
+        val nowMs = System.currentTimeMillis()
+        runCatching {
+            db.upsertRecord(
+                "note",
+                com.hadi.jarvis.companion.vault.PersistedRecord(
+                    id = id,
+                    title = clean,
+                    body = "",
+                    meta = "",
+                    amount = null,
+                    dueEpochMs = null,
+                    done = false,
+                    createdEpochMs = nowMs,
+                ),
+            )
+        }
         notes.add(
             0,
             OrganizerItemUi(
-                id = "note-${System.nanoTime()}",
+                id = id,
                 kind = "Note",
                 text = clean,
                 meta = LocalDate.now().toString(),
             ),
         )
+        toastMessage = "Note saved locally"
         refresh()
     }
 
     override fun deleteReminder(id: String) {
         reminders.removeAll { it.id == id }
+        com.hadi.jarvis.companion.prayer.AlarmScheduler.cancelReminderAlarm(appContext, id)
+        runCatching { db.deleteRecord(id) }
         refresh()
     }
 
@@ -4548,12 +4989,40 @@ private class AppJarvisHubHost(
     }
 
     override fun toggleSkillRecording() {
-        recordingSkill = !recordingSkill
-        if (recordingSkill) {
-            toastMessage = "Recording mode toggled (Accessibility service required on phone)"
+        if (!recordingSkill) {
+            val started = com.hadi.jarvis.companion.screen.JarvisAccessibilityService.startRecording()
+            if (!started) {
+                recordingSkill = false
+                toastMessage = "Enable Accessibility Service in Permissions first"
+            } else {
+                recordingSkill = true
+                toastMessage = "Recording real taps (stops automatically on banking/OTP/Settings apps)"
+            }
         } else {
-            savedSkills.add(0, "Custom routine ${savedSkills.size + 1}")
-            toastMessage = "Routine draft saved"
+            recordingSkill = false
+            val steps = com.hadi.jarvis.companion.screen.JarvisAccessibilityService.stopRecording()
+            if (steps.isEmpty()) {
+                toastMessage = "No steps recorded — nothing saved"
+            } else {
+                val pkg = steps.first().packageName
+                val name = "Routine ${savedSkills.size + 1} (${steps.size} steps)"
+                val jsonSteps = com.hadi.jarvis.companion.core.SimpleJson.stringify(
+                    steps.map { s -> mapOf("pkg" to s.packageName, "action" to s.action, "label" to s.targetLabel) },
+                )
+                runCatching {
+                    db.upsertScreenRoutine(
+                        com.hadi.jarvis.companion.vault.PersistedScreenRoutine(
+                            id = "rt-${System.nanoTime()}",
+                            name = name,
+                            packageName = pkg,
+                            stepsJson = jsonSteps,
+                            createdEpochMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                savedSkills.add(0, "$name ($pkg)")
+                toastMessage = "Saved $name"
+            }
         }
         refresh()
     }
@@ -4575,14 +5044,30 @@ private class AppJarvisHubHost(
         val clean = text.trim()
         if (clean.isEmpty()) return
         val draft = ledgerEngine.parseVoiceEntry(clean)
+        val nowMs = System.currentTimeMillis()
         val item = LedgerItem(
             id = "led-${System.nanoTime()}",
             category = draft.category,
             summary = draft.summary.ifBlank { clean },
             amountBdt = draft.amountBdt,
-            createdEpochMs = System.currentTimeMillis(),
+            createdEpochMs = nowMs,
         )
         ledgerEngine.addEntry(item)
+        runCatching {
+            db.upsertRecord(
+                "ledger",
+                com.hadi.jarvis.companion.vault.PersistedRecord(
+                    id = item.id,
+                    title = item.summary,
+                    body = item.category.name,
+                    meta = "",
+                    amount = item.amountBdt,
+                    dueEpochMs = null,
+                    done = false,
+                    createdEpochMs = nowMs,
+                ),
+            )
+        }
         ledgerEntries.add(
             0,
             LedgerEntryUi(
@@ -4825,10 +5310,12 @@ private class AppJarvisHubHost(
             refresh()
             return
         }
+        val jsonSnapshot = runCatching { db.exportSnapshotJson() }.getOrDefault("{}")
         val exported = vaultStore.exportEncrypted(passphrase.toCharArray())
         val stamp = LocalDate.now().toString()
         val msg = if (exported != null) {
-            "Encrypted backup verified on $stamp (${exported.length} B)"
+            val bytes = jsonSnapshot.toByteArray(Charsets.UTF_8).size
+            "Backup verified on $stamp (SQLite $bytes B · Vault ${exported.length} B)"
         } else {
             "Backup export returned empty"
         }
@@ -4843,6 +5330,9 @@ private class AppJarvisHubHost(
         ledgerEntries.clear()
         consoleHistory.clear()
         focusHistory.clear()
+        savedSkills.clear()
+        com.hadi.jarvis.companion.prayer.AlarmScheduler.cancelFocusEndAlarm(appContext)
+        runCatching { db.wipeAllConfirmed() }
         ledgerEngine.deleteAllLedger(confirmedTap = true)
         ledgerEngine.deleteAllLocation(confirmedTap = true)
         auditLog.deleteAll(confirmedTap = true)

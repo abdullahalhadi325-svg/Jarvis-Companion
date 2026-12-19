@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.StateFlow
 
 enum class BottomTab(val route: String, val label: String) {
     HOME("home", "Home"),
-    CONSOLE("console", "Console"),
     FEATURES("features", "Features"),
     MODELS("models", "Models"),
     SETTINGS("settings_hub", "Settings"),

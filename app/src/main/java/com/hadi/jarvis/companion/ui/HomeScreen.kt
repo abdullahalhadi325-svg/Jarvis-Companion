@@ -10,11 +10,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,22 +25,25 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,11 +56,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,10 +76,7 @@ import com.hadi.jarvis.companion.orb.OrbOverlayController
 import com.hadi.jarvis.companion.orb.OrbSurfaceView
 import com.hadi.jarvis.companion.ui.theme.GlassBadge
 import com.hadi.jarvis.companion.ui.theme.GlassCard
-import com.hadi.jarvis.companion.ui.theme.GlassIconBadge
 import com.hadi.jarvis.companion.ui.theme.GlassPillButton
-import com.hadi.jarvis.companion.ui.theme.GlassSectionHeader
-import com.hadi.jarvis.companion.ui.theme.GlassStatusChip
 import com.hadi.jarvis.companion.ui.theme.JarvisColors
 import com.hadi.jarvis.companion.ui.theme.JarvisRadius
 import com.hadi.jarvis.companion.ui.theme.JarvisSpacing
@@ -87,7 +84,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     state: JarvisState,
@@ -150,9 +146,8 @@ fun HomeScreen(
         HomePresentation.describeState(state, templates)
     }
 
-    var hasRecordPermission by remember {
-        mutableStateOf(hasRecordAudioPermission(context))
-    }
+    var typedCommand by remember { mutableStateOf("") }
+    var hasRecordPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
     var freeStorageBytes by remember { mutableStateOf<Long?>(null) }
     var appSizeBytes by remember { mutableStateOf<Long?>(null) }
     var orbView by remember { mutableStateOf<OrbSurfaceView?>(null) }
@@ -224,6 +219,10 @@ fun HomeScreen(
         }
     }
 
+    val submitInput: () -> Unit = {
+        typedCommand = HomePresentation.submitTypedCommand(typedCommand, onSendCommand)
+    }
+
     val receiptCard = remember(latestReceipt, templates) {
         HomePresentation.buildReceiptCard(latestReceipt, templates)
     }
@@ -238,92 +237,109 @@ fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .verticalScroll(rememberScrollState())
+            .imePadding()
             .padding(horizontal = JarvisSpacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        // Minimal Header: Title + Next Prayer line + 1-tap Console icon
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
+                .padding(top = JarvisSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                )
+                val prayerLine = buildString {
+                    if (homeDashboard.nextPrayerLabel.isNotBlank() && homeDashboard.nextPrayerLabel != "—") {
+                        append(homeDashboard.nextPrayerLabel)
+                        if (homeDashboard.nextPrayerCountdown.isNotBlank()) {
+                            append(" · ")
+                            append(homeDashboard.nextPrayerCountdown)
+                        }
+                    } else if (homeDashboard.gregorianDate.isNotBlank()) {
+                        append(homeDashboard.gregorianDate)
+                    } else {
+                        append(homeDashboard.activeBrainLabel)
+                    }
+                }
+                Text(
+                    text = prayerLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onOpenFeature(FeatureId.PRAYER) },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(
+                    onClick = onOpenConsole,
+                    modifier = Modifier.testTag("home_console_button"),
+                ) {
+                    Icon(
+                        imageVector = JarvisIcons.Console,
+                        contentDescription = "Console",
+                        tint = JarvisColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    onClick = onOpenPermissionWizard,
+                    modifier = Modifier.testTag("home_wizard_button"),
+                ) {
+                    Icon(
+                        imageVector = JarvisIcons.Shield,
+                        contentDescription = "Permissions",
+                        tint = if (homeDashboard.permissionsMissingCount > 0) JarvisColors.AccentGold else JarvisColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        // Scrollable center stage (orb + active prompt/receipt only)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 600.dp),
-            verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                .widthIn(max = 600.dp)
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
         ) {
-            // Top bar: Greeting + Date + Hijri + subtle action icons
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = JarvisSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = homeDashboard.greeting,
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val dateLine = listOf(homeDashboard.gregorianDate, homeDashboard.hijriDate)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" · ")
-                    Text(
-                        text = dateLine.ifBlank { stringResource(R.string.app_name) },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(
-                        onClick = onDiagnosticsClick,
-                        modifier = Modifier.testTag("home_diagnostics_button"),
-                    ) {
-                        Icon(
-                            imageVector = JarvisIcons.Diagnostics,
-                            contentDescription = stringResource(R.string.action_diagnostics),
-                            tint = JarvisColors.TextSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = onSettingsClick,
-                        modifier = Modifier.testTag("home_settings_button"),
-                    ) {
-                        Icon(
-                            imageVector = JarvisIcons.Settings,
-                            contentDescription = stringResource(R.string.action_settings),
-                            tint = JarvisColors.TextSecondary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-
-            // Dismissible first-run Permission Wizard banner
             AnimatedVisibility(visible = homeDashboard.showWizardBanner) {
-                GlassCard(
-                    accentBorder = true,
-                    contentPadding = PaddingValues(horizontal = JarvisSpacing.md, vertical = 12.dp),
-                    onClick = onOpenPermissionWizard,
+                Surface(
+                    shape = RoundedCornerShape(JarvisRadius.md),
+                    color = JarvisColors.Surface,
+                    border = BorderStroke(1.dp, JarvisColors.AccentGold.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = JarvisSpacing.sm)
+                        .clickable(onClick = onOpenPermissionWizard),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        GlassIconBadge(icon = JarvisIcons.Shield, size = 36.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Finish phone setup (${homeDashboard.permissionsMissingCount} optional)",
+                                text = "Setup pending (${homeDashboard.permissionsMissingCount} permissions)",
                                 style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = JarvisColors.TextPrimary,
                             )
                             Text(
-                                text = "Huawei EMUI launch, notifications & overlay wizard",
+                                text = "Tap to check Huawei EMUI launch, overlay & access",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = JarvisColors.TextSecondary,
                             )
                         }
                         Box(
@@ -331,7 +347,7 @@ fun HomeScreen(
                                 .heightIn(min = 48.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onDismissWizardBanner)
-                                .padding(horizontal = 8.dp),
+                                .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -344,169 +360,60 @@ fun HomeScreen(
                 }
             }
 
-            // Scrollable live status chip row
-            Row(
+            // Center Golden Particle Orb (OrbShader.kt preserved byte-identical!)
+            Box(
+                modifier = Modifier
+                    .size(OrbGeometry.IN_APP_ORB_DP.dp)
+                    .clickable(onClick = triggerTalk)
+                    .testTag("home_orb_hero"),
+                contentAlignment = Alignment.Center,
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        OrbSurfaceView(
+                            context = ctx,
+                            viewSizeDp = OrbGeometry.IN_APP_ORB_DP,
+                            isOverlay = false,
+                            statsTracker = orbController.statsTracker,
+                        ).apply {
+                            setOrbState(statePres.orbVisualState)
+                            setVoiceControl(manualLevel = voiceLevel.coerceIn(0f, 1f), simulate = false)
+                            startEntrance(
+                                showRequestedNanos = System.nanoTime(),
+                                startOffsetX = 0f,
+                                startOffsetY = 0f,
+                            )
+                        }.also { orbView = it }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(JarvisSpacing.sm))
+
+            Text(
+                text = statePres.label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (statePres.isActive) JarvisColors.AccentGold else JarvisColors.TextSecondary,
+                modifier = Modifier.testTag("home_state_label"),
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = caption.ifBlank { "Tap the orb or ask anything" },
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (caption.isNotBlank()) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
-            ) {
-                GlassStatusChip(
-                    label = "${homeDashboard.nextPrayerLabel} · ${homeDashboard.nextPrayerCountdown}",
-                    icon = JarvisIcons.Prayer,
-                    accent = true,
-                    onClick = { onOpenFeature(FeatureId.PRAYER) },
-                )
-                if (homeDashboard.batteryPct >= 0) {
-                    val tempStr = if (homeDashboard.batteryTempC > 0f) " · ${homeDashboard.batteryTempC.toInt()}°C" else ""
-                    GlassStatusChip(
-                        label = "${homeDashboard.batteryPct}%$tempStr",
-                        icon = JarvisIcons.Battery,
-                        onClick = { onOpenFeature(FeatureId.DOCTOR) },
-                    )
-                }
-                GlassStatusChip(
-                    label = homeDashboard.activeBrainLabel,
-                    icon = JarvisIcons.Brain,
-                    dotColor = JarvisColors.StatusActive,
-                    onClick = { onOpenFeature(FeatureId.BRAINS) },
-                )
-                GlassStatusChip(
-                    label = homeDashboard.wakeStatusLabel,
-                    icon = JarvisIcons.Voice,
-                    dotColor = if (homeDashboard.wakeEnabled) JarvisColors.StatusActive else JarvisColors.TextMuted,
-                    onClick = { onOpenFeature(FeatureId.VOICE) },
-                )
-            }
+                    .padding(horizontal = JarvisSpacing.md)
+                    .testTag("home_caption_text"),
+            )
 
-            // Hero Golden Particle Orb (OrbShader.kt preserved byte-identical!)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(OrbGeometry.IN_APP_ORB_DP.dp)
-                        .testTag("home_orb_hero"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            OrbSurfaceView(
-                                context = ctx,
-                                viewSizeDp = OrbGeometry.IN_APP_ORB_DP,
-                                isOverlay = false,
-                                statsTracker = orbController.statsTracker,
-                            ).apply {
-                                setOrbState(statePres.orbVisualState)
-                                setVoiceControl(manualLevel = voiceLevel.coerceIn(0f, 1f), simulate = false)
-                                startEntrance(
-                                    showRequestedNanos = System.nanoTime(),
-                                    startOffsetX = 0f,
-                                    startOffsetY = 0f,
-                                )
-                            }.also { orbView = it }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(JarvisSpacing.xxs))
-
-                GlassStatusChip(
-                    label = statePres.label,
-                    dotColor = if (statePres.isActive) JarvisColors.AccentGold else JarvisColors.TextMuted,
-                    accent = statePres.isActive,
-                    modifier = Modifier.testTag("home_state_label"),
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                Text(
-                    text = caption.ifBlank { "Tap Talk or pick a quick action below" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (caption.isNotBlank()) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = JarvisSpacing.md)
-                        .testTag("home_caption_text"),
-                )
-            }
-
-            // Primary Talk / PTT + Stop Controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 56.dp)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(JarvisColors.AccentGold, JarvisColors.AccentGoldSoft),
-                            ),
-                        )
-                        .combinedClickable(
-                            onClick = triggerTalk,
-                            onLongClick = triggerTalk,
-                        )
-                        .testTag("home_talk_button"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = JarvisIcons.Mic,
-                            contentDescription = null,
-                            tint = JarvisColors.OnAccent,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(
-                            text = if (statePres.isActive) "Listening · Hold PTT" else "Talk to Jarvis",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = JarvisColors.OnAccent,
-                        )
-                    }
-                }
-                AnimatedVisibility(
-                    visible = statePres.isActive,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                ) {
-                    GlassPillButton(
-                        label = stringResource(R.string.action_stop),
-                        icon = JarvisIcons.Stop,
-                        danger = true,
-                        onClick = onStopClick,
-                        modifier = Modifier.testTag("home_stop_button"),
-                    )
-                }
-            }
-
-            // Quick Action Pill Row (<= 2 taps to everything)
-            GlassSectionHeader(title = "Quick actions")
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
-            ) {
-                QuickActionGlassPill("Console", JarvisIcons.Console, onOpenConsole)
-                QuickActionGlassPill("Prayer", JarvisIcons.Prayer) { onOpenFeature(FeatureId.PRAYER) }
-                QuickActionGlassPill("Focus", JarvisIcons.Focus) { onOpenFeature(FeatureId.FOCUS) }
-                QuickActionGlassPill("Organize", JarvisIcons.Organizer) { onOpenFeature(FeatureId.ORGANIZER) }
-                QuickActionGlassPill("Emergency", JarvisIcons.Emergency) { onOpenFeature(FeatureId.EMERGENCY) }
-                QuickActionGlassPill("Models", JarvisIcons.Models, onModelsClick)
-            }
-
-            // Inline Confirmation Card (when action needs approval)
+            // Inline Confirmation Card (shown ONLY when an action awaits confirmation)
             if (confirmationCard != null) {
+                Spacer(modifier = Modifier.height(JarvisSpacing.md))
                 GlassCard(
                     accentBorder = true,
                     modifier = Modifier.testTag("home_confirmation_card"),
@@ -557,23 +464,18 @@ fun HomeScreen(
                 }
             }
 
-            // Latest Receipt Card
+            // Inline Latest Receipt Card (shown ONLY when a real action receipt exists)
             if (receiptCard != null) {
+                Spacer(modifier = Modifier.height(JarvisSpacing.sm))
                 GlassCard(
                     errorBorder = receiptCard.isFailureStyle,
                     modifier = Modifier.testTag("home_receipt_card"),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        GlassBadge(
-                            text = receiptCard.outcomeLabel,
-                            color = if (receiptCard.isFailureStyle) JarvisColors.Error else JarvisColors.StatusActive,
-                            modifier = Modifier.testTag("receipt_outcome_text"),
-                        )
-                    }
+                    GlassBadge(
+                        text = receiptCard.outcomeLabel,
+                        color = if (receiptCard.isFailureStyle) JarvisColors.Error else JarvisColors.StatusSafe,
+                        modifier = Modifier.testTag("receipt_outcome_text"),
+                    )
                     Text(
                         text = receiptCard.bodyBn,
                         style = MaterialTheme.typography.bodyMedium,
@@ -582,109 +484,169 @@ fun HomeScreen(
                     )
                 }
             }
+        }
 
-            // "Today" Glass Card
-            GlassSectionHeader(
-                title = "Today",
-                trailing = "Open Console",
-                onTrailingClick = onOpenConsole,
-            )
-            GlassCard {
-                homeDashboard.todayRoutineItems.forEach { item ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(JarvisColors.AccentGold),
-                        )
-                        Text(
-                            text = item,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
-                if (!homeDashboard.lastActionSummary.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Last action: ${homeDashboard.lastActionSummary}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = JarvisColors.AccentGoldSoft,
-                    )
-                }
-                if (!homeDashboard.companionNudge.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = homeDashboard.companionNudge,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            // Floating Overlay Orb Toggle Card
-            GlassCard(
-                contentPadding = PaddingValues(horizontal = JarvisSpacing.md, vertical = 10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        GlassIconBadge(icon = JarvisIcons.Companion, size = 36.dp)
-                        Column {
-                            Text(
-                                text = "Floating overlay orb",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = "Shows Jarvis over other apps when Overlay is enabled",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = homeDashboard.overlayActive,
-                        onCheckedChange = onToggleOverlay,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = JarvisColors.OnAccent,
-                            checkedTrackColor = JarvisColors.AccentGold,
-                        ),
-                    )
-                }
-            }
-
-            // Subtle device / storage footer
+        // Bottom dock: 4 quiet suggestion chips + single input bar + subtle status line
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 78.dp),
+            verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = JarvisSpacing.xxs),
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+            ) {
+                val suggestions = remember {
+                    listOf(
+                        "পরবর্তী নামাজ কখন?" to "পরবর্তী নামাজ কখন?",
+                        "25 min focus" to "Start 25 min focus",
+                        "আজকের খরচ" to "আজকের খরচ কত?",
+                        "Phone health" to "Check phone health",
+                    )
+                }
+                suggestions.forEach { (label, command) ->
+                    Surface(
+                        shape = CircleShape,
+                        color = JarvisColors.Surface,
+                        border = BorderStroke(1.dp, JarvisColors.Outline),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(CircleShape)
+                            .clickable { onSendCommand(command) },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = JarvisColors.TextSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+            ) {
+                OutlinedTextField(
+                    value = typedCommand,
+                    onValueChange = { typedCommand = it },
+                    placeholder = {
+                        Text(
+                            text = templates.commandHint,
+                            color = JarvisColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    singleLine = true,
+                    shape = CircleShape,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submitInput() }),
+                    trailingIcon = {
+                        if (typedCommand.isNotBlank()) {
+                            IconButton(
+                                onClick = submitInput,
+                                modifier = Modifier.testTag("home_send_button"),
+                            ) {
+                                Icon(
+                                    imageVector = JarvisIcons.Send,
+                                    contentDescription = templates.sendAction,
+                                    tint = JarvisColors.AccentGold,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = JarvisColors.AccentGold,
+                        unfocusedBorderColor = JarvisColors.Outline,
+                        focusedContainerColor = JarvisColors.Surface,
+                        unfocusedContainerColor = JarvisColors.Surface,
+                        focusedTextColor = JarvisColors.TextPrimary,
+                        unfocusedTextColor = JarvisColors.TextPrimary,
+                        cursorColor = JarvisColors.AccentGold,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("home_command_input"),
+                )
+
+                AnimatedVisibility(
+                    visible = statePres.isActive,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = JarvisColors.Error.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, JarvisColors.Error.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onStopClick)
+                            .testTag("home_stop_button"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = JarvisIcons.Stop,
+                                contentDescription = templates.stopAction,
+                                tint = JarvisColors.Error,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (!statePres.isActive) {
+                    Surface(
+                        shape = CircleShape,
+                        color = JarvisColors.AccentGold,
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = triggerTalk)
+                            .testTag("home_talk_button"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = JarvisIcons.Mic,
+                                contentDescription = templates.talkAction,
+                                tint = JarvisColors.OnAccent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = if (hasRecordPermission) templates.micGranted else templates.micNotGranted,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (hasRecordPermission) JarvisColors.StatusActive else JarvisColors.TextMuted,
+                    color = if (hasRecordPermission) JarvisColors.TextMuted else JarvisColors.StatusWarning,
                     modifier = Modifier.testTag("home_permission_status"),
                 )
                 Text(
                     text = storageNotice.summaryText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = JarvisColors.TextMuted,
+                    color = if (storageNotice.isLowStorage) JarvisColors.Error else JarvisColors.TextMuted,
                     modifier = Modifier.testTag("home_storage_notice"),
                 )
             }
@@ -696,41 +658,6 @@ fun HomeScreen(
                     modifier = Modifier.testTag("home_storage_warning"),
                 )
             }
-
-            // Bottom clearance for floating liquid-glass nav bar
-            Spacer(modifier = Modifier.height(92.dp).navigationBarsPadding())
-        }
-    }
-}
-
-@Composable
-private fun QuickActionGlassPill(
-    label: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-) {
-    GlassCard(
-        shape = RoundedCornerShape(JarvisRadius.lg),
-        onClick = onClick,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-        modifier = Modifier.widthIn(min = 90.dp),
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = JarvisColors.AccentGold,
-                modifier = Modifier.size(20.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = JarvisColors.TextPrimary,
-                maxLines = 1,
-            )
         }
     }
 }

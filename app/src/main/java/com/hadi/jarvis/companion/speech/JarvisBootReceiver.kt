@@ -38,6 +38,6 @@ class JarvisBootReceiver : BroadcastReceiver() {
     companion object {
         const val PREFS_NAME = "jarvis_companion_prefs"
         const val KEY_WAKE_ON_BOOT = "wake_listening_enabled"
-        const val ACTION_RESCHEDULE_ALARMS = "com.hadi.jarvis.companion.speech.RESCHEDULE_ALARMS"
+        const val ACTION_RESCHEDULE_ALARMS = "com.hadi.jarvis.companion.core.RESCHEDULE_ALARMS"
     }
 }

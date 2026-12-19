@@ -65,8 +65,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Lightweight dark aurora backdrop with a subtle golden halo behind the hero orb.
- * Renders cleanly at 60fps on API 29 (Huawei P30) with zero full-screen blur shaders.
+ * Clean flat dark backdrop (no aurora blobs, no blur shaders).
  */
 @Composable
 fun JarvisBackdrop(
@@ -75,77 +74,28 @@ fun JarvisBackdrop(
     goldGlowStrength: Float = 1.0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val appearance = LocalJarvisAppearance.current
-    val effectiveGlow = (0.14f * goldGlowStrength * appearance.effectiveGoldAlpha).coerceIn(0f, 0.28f)
     Box(
         modifier = modifier
             .fillMaxSize()
-            .drawBehind {
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            JarvisColors.AuroraSlate,
-                            JarvisColors.Background,
-                            JarvisColors.BackgroundDeep,
-                        ),
-                    ),
-                )
-                // Soft slate depth at upper-right
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            JarvisColors.AuroraSlate.copy(alpha = 0.55f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.88f, size.height * 0.14f),
-                        radius = size.maxDimension * 0.45f,
-                    ),
-                )
-                // Subtle golden glow behind orb zone
-                if (effectiveGlow > 0.005f) {
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                JarvisColors.AccentGold.copy(alpha = effectiveGlow),
-                                JarvisColors.AccentGold.copy(alpha = effectiveGlow * 0.35f),
-                                Color.Transparent,
-                            ),
-                            center = Offset(size.width * 0.5f, size.height * goldGlowCenterYFraction),
-                            radius = size.minDimension * 0.72f,
-                        ),
-                    )
-                }
-            },
+            .background(JarvisColors.Background),
         content = content,
     )
 }
 
 /**
- * Subtle optional RenderEffect blur strictly on API 31+ for small static glass elements;
- * gracefully no-ops to alpha-only translucency on API 29/30 (Huawei P30).
+ * No-op blur modifier (liquid glass blur removed intentionally for minimal flat UI).
  */
-fun Modifier.optionalGlassBlur(radiusDp: Float = 14f): Modifier {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && radiusDp > 0f) {
-        this.graphicsLayer {
-            val px = radiusDp * density
-            renderEffect = android.graphics.RenderEffect
-                .createBlurEffect(px, px, android.graphics.Shader.TileMode.CLAMP)
-                .asComposeRenderEffect()
-        }
-    } else {
-        this
-    }
-}
+fun Modifier.optionalGlassBlur(radiusDp: Float = 0f): Modifier = this
 
 /**
- * Tactile 0.97 press-scale animation that honors reduced-motion and battery saver.
+ * Subtle tactile press-scale animation that honors reduced-motion and battery saver.
  */
 fun Modifier.pressScale(interactionSource: MutableInteractionSource): Modifier = composed {
     val appearance = LocalJarvisAppearance.current
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && appearance.effectiveMotion) 0.97f else 1f,
-        animationSpec = spring(stiffness = 700f, dampingRatio = 0.72f),
+        targetValue = if (pressed && appearance.effectiveMotion) 0.98f else 1f,
+        animationSpec = spring(stiffness = 750f, dampingRatio = 0.8f),
         label = "press_scale",
     )
     this.graphicsLayer {
@@ -155,31 +105,23 @@ fun Modifier.pressScale(interactionSource: MutableInteractionSource): Modifier =
 }
 
 /**
- * Translucent frosted liquid-glass container: alpha-blended surface, 1px specular border,
- * soft elevation shadow, and subtle top-edge highlight.
+ * Clean solid dark surface card with subtle 1dp border. Zero blur, zero translucency, zero liquid glass.
  */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(JarvisRadius.lg),
+    shape: Shape = RoundedCornerShape(JarvisRadius.md),
     accentBorder: Boolean = false,
     errorBorder: Boolean = false,
     onClick: (() -> Unit)? = null,
     contentPadding: PaddingValues = PaddingValues(JarvisSpacing.md),
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val appearance = LocalJarvisAppearance.current
     val interactionSource = remember { MutableInteractionSource() }
-    val fillAlpha = appearance.effectiveGlassAlpha
     val borderColor = when {
-        errorBorder -> JarvisColors.Error.copy(alpha = 0.65f)
-        accentBorder -> JarvisColors.AccentGold.copy(alpha = 0.55f * appearance.effectiveGoldAlpha.coerceAtMost(1f))
-        else -> JarvisColors.GlassBorder
-    }
-    val topHighlightColor = when {
-        errorBorder -> JarvisColors.Error.copy(alpha = 0.16f)
-        accentBorder -> JarvisColors.AccentGold.copy(alpha = 0.16f)
-        else -> JarvisColors.GlassHighlight
+        errorBorder -> JarvisColors.Error.copy(alpha = 0.7f)
+        accentBorder -> JarvisColors.AccentGold.copy(alpha = 0.5f)
+        else -> JarvisColors.Outline
     }
 
     val clickableModifier = if (onClick != null) {
@@ -188,44 +130,19 @@ fun GlassCard(
             .clip(shape)
             .clickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material3.ripple(color = JarvisColors.AccentGold.copy(alpha = 0.2f)),
+                indication = androidx.compose.material3.ripple(color = JarvisColors.AccentGold.copy(alpha = 0.14f)),
                 onClick = onClick,
             )
     } else {
         Modifier.clip(shape)
     }
 
-    Box(
-        modifier = modifier
-            .shadow(elevation = 8.dp, shape = shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black)
-            .then(clickableModifier)
-            .background(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        JarvisColors.GlassBase.copy(alpha = (fillAlpha + 0.12f).coerceAtMost(0.94f)),
-                        JarvisColors.Surface.copy(alpha = fillAlpha),
-                    ),
-                ),
-                shape = shape,
-            )
-            .border(width = 1.dp, color = borderColor, shape = shape),
+    Surface(
+        modifier = modifier.then(clickableModifier),
+        shape = shape,
+        color = JarvisColors.Surface,
+        border = BorderStroke(1.dp, borderColor),
     ) {
-        // Subtle top-edge highlight band
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            topHighlightColor,
-                            topHighlightColor,
-                            Color.Transparent,
-                        ),
-                    ),
-                ),
-        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -248,35 +165,12 @@ fun GlassPillButton(
     enabled: Boolean = true,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val appearance = LocalJarvisAppearance.current
-    val bgBrush = when {
-        !enabled -> Brush.horizontalGradient(
-            listOf(JarvisColors.Surface.copy(alpha = 0.4f), JarvisColors.Surface.copy(alpha = 0.4f)),
-        )
-        accent -> Brush.horizontalGradient(
-            listOf(
-                JarvisColors.AccentGold,
-                JarvisColors.AccentGoldSoft.copy(alpha = 0.92f),
-            ),
-        )
-        danger -> Brush.horizontalGradient(
-            listOf(
-                JarvisColors.Error.copy(alpha = 0.22f),
-                JarvisColors.Error.copy(alpha = 0.14f),
-            ),
-        )
-        selected -> Brush.horizontalGradient(
-            listOf(
-                JarvisColors.AccentGold.copy(alpha = 0.22f),
-                JarvisColors.AccentGold.copy(alpha = 0.12f),
-            ),
-        )
-        else -> Brush.verticalGradient(
-            listOf(
-                JarvisColors.SurfaceElevated.copy(alpha = (appearance.effectiveGlassAlpha + 0.12f).coerceAtMost(0.9f)),
-                JarvisColors.GlassBase.copy(alpha = appearance.effectiveGlassAlpha),
-            ),
-        )
+    val bgColor = when {
+        !enabled -> JarvisColors.SurfaceContainer
+        accent -> JarvisColors.AccentGold
+        danger -> JarvisColors.Error.copy(alpha = 0.16f)
+        selected -> JarvisColors.AccentGoldDim
+        else -> JarvisColors.SurfaceElevated
     }
     val contentColor = when {
         !enabled -> JarvisColors.TextMuted
@@ -288,9 +182,9 @@ fun GlassPillButton(
     val borderColor = when {
         !enabled -> JarvisColors.Outline
         accent -> Color.Transparent
-        danger -> JarvisColors.Error.copy(alpha = 0.5f)
-        selected -> JarvisColors.AccentGold.copy(alpha = 0.55f)
-        else -> JarvisColors.GlassBorder
+        danger -> JarvisColors.Error.copy(alpha = 0.45f)
+        selected -> JarvisColors.AccentGold.copy(alpha = 0.5f)
+        else -> JarvisColors.OutlineStrong
     }
 
     Box(
@@ -298,7 +192,7 @@ fun GlassPillButton(
             .heightIn(min = 48.dp)
             .pressScale(interactionSource)
             .clip(CircleShape)
-            .background(bgBrush, CircleShape)
+            .background(bgColor, CircleShape)
             .border(1.dp, borderColor, CircleShape)
             .clickable(
                 enabled = enabled,
@@ -343,16 +237,15 @@ fun GlassStatusChip(
     accent: Boolean = false,
     onClick: (() -> Unit)? = null,
 ) {
-    val appearance = LocalJarvisAppearance.current
     val bgColor = if (accent) {
-        JarvisColors.AccentGold.copy(alpha = 0.16f)
+        JarvisColors.AccentGoldDim
     } else {
-        JarvisColors.GlassBase.copy(alpha = (appearance.effectiveGlassAlpha + 0.08f).coerceAtMost(0.88f))
+        JarvisColors.SurfaceElevated
     }
     val borderColor = if (accent) {
         JarvisColors.AccentGold.copy(alpha = 0.48f)
     } else {
-        JarvisColors.GlassBorder
+        JarvisColors.OutlineStrong
     }
     val textColor = if (accent) JarvisColors.AccentGoldSoft else JarvisColors.TextPrimary
     val content: @Composable () -> Unit = {

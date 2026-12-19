@@ -21,6 +21,7 @@ data class SpikeModelEntryUi(
     val hasExpectedSha256: Boolean,
     val status: SpikeModelStatus,
     val sizeBytes: Long? = null,
+    val isActive: Boolean = false,
 )
 
 data class SpeechSpikeUiState(
@@ -51,6 +52,10 @@ interface SpeechSpikeHost {
 
     fun downloadModel(id: String)
     fun importModel(id: String, uri: Uri)
+    fun activateModel(id: String) {}
+    fun deleteModel(id: String) {}
+    fun testModel(id: String) {}
+    fun downloadCustomModel(targetId: String, url: String, expectedSha256: String?) {}
     fun startKws()
     fun stopKws()
     fun selectVadSilence(seconds: Float)

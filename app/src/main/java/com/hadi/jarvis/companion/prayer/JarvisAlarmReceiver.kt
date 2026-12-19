@@ -1,28 +1,76 @@
 package com.hadi.jarvis.companion.prayer
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.RingtoneManager
 import android.os.Build
+import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import com.hadi.jarvis.companion.R
+import java.util.Locale
 
 /**
- * Handles scheduled prayer, routine, reminder, and focus-end alarms cleanly on Android 10+.
- * Only posts a local notification; never executes RED/destructive actions in the background.
+ * Handles scheduled prayer, routine, reminder, focus-end, snooze/dismiss, and reboot reschedule
+ * broadcasts cleanly on Android 10+.
  */
 class JarvisAlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, action.hashCode())
+
+        if (action == ACTION_DISMISS) {
+            manager?.cancel(notificationId)
+            return
+        }
+
+        if (action == ACTION_SNOOZE) {
+            manager?.cancel(notificationId)
+            val title = intent.getStringExtra(EXTRA_TITLE) ?: context.getString(R.string.alarm_title_reminder)
+            val body = intent.getStringExtra(EXTRA_BODY) ?: context.getString(R.string.alarm_body_reminder)
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val snoozeIntent = Intent(context, JarvisAlarmReceiver::class.java).apply {
+                this.action = ACTION_REMINDER_ALARM
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_BODY, "$body (snoozed 10m)")
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            }
+            val pi = PendingIntent.getBroadcast(
+                context,
+                notificationId,
+                snoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val trigger = System.currentTimeMillis() + 10L * 60L * 1000L
+            runCatching {
+                if (AlarmScheduler.canScheduleExact(context)) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+                } else {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+                }
+            }
+            return
+        }
+
+        if (action == ACTION_RESCHEDULE_ALARMS ||
+            action == Intent.ACTION_BOOT_COMPLETED ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            AlarmScheduler.rescheduleAllPersisted(context)
+            return
+        }
+
         val title = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
             ?: defaultTitleFor(context, action)
         val body = intent.getStringExtra(EXTRA_BODY)?.takeIf { it.isNotBlank() }
             ?: defaultBodyFor(context, action)
-        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, action.hashCode())
+        val speakText = intent.getStringExtra(EXTRA_SPEAK_TEXT)
 
         ensureChannel(context)
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
@@ -37,20 +85,71 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
             null
         }
 
+        val snoozePi = PendingIntent.getBroadcast(
+            context,
+            notificationId + 10000,
+            Intent(context, JarvisAlarmReceiver::class.java).apply {
+                this.action = ACTION_SNOOZE
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_BODY, body)
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val dismissPi = PendingIntent.getBroadcast(
+            context,
+            notificationId + 20000,
+            Intent(context, JarvisAlarmReceiver::class.java).apply {
+                this.action = ACTION_DISMISS
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val soundUri = RingtoneManager.getDefaultUri(
+            if (action == ACTION_PRAYER_ALARM) RingtoneManager.TYPE_ALARM else RingtoneManager.TYPE_NOTIFICATION,
+        )
+
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setSound(soundUri)
             .setAutoCancel(true)
+            .addAction(0, "Snooze 10m", snoozePi)
+            .addAction(0, "Dismiss", dismissPi)
             .apply {
                 if (pendingIntent != null) setContentIntent(pendingIntent)
             }
             .build()
 
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         manager?.notify(notificationId, notification)
+
+        // Automatically re-schedule the next day's prayer alarm after one fires.
+        if (action == ACTION_PRAYER_ALARM) {
+            AlarmScheduler.scheduleDailyPrayers(context)
+        }
+
+        // Best-effort spoken cue when TTS text is supplied (non-blocking).
+        if (!speakText.isNullOrBlank()) {
+            val pending = goAsync()
+            var ttsRef: TextToSpeech? = null
+            ttsRef = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val tts = ttsRef
+                    val bn = Locale("bn", "BD")
+                    val res = tts?.setLanguage(bn)
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        tts?.language = Locale.US
+                    }
+                    tts?.speak(speakText, TextToSpeech.QUEUE_FLUSH, null, "jarvis_alarm_$notificationId")
+                }
+                pending.finish()
+            }
+        }
     }
 
     private fun ensureChannel(context: Context) {
@@ -64,6 +163,7 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
                     NotificationManager.IMPORTANCE_HIGH,
                 ).apply {
                     description = context.getString(R.string.notification_channel_reminders_desc)
+                    enableVibration(true)
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -90,8 +190,12 @@ class JarvisAlarmReceiver : BroadcastReceiver() {
         const val ACTION_ROUTINE_ALARM = "com.hadi.jarvis.companion.prayer.ROUTINE_ALARM"
         const val ACTION_REMINDER_ALARM = "com.hadi.jarvis.companion.prayer.REMINDER_ALARM"
         const val ACTION_FOCUS_END = "com.hadi.jarvis.companion.prayer.FOCUS_END"
+        const val ACTION_SNOOZE = "com.hadi.jarvis.companion.prayer.ALARM_SNOOZE"
+        const val ACTION_DISMISS = "com.hadi.jarvis.companion.prayer.ALARM_DISMISS"
+        const val ACTION_RESCHEDULE_ALARMS = "com.hadi.jarvis.companion.core.RESCHEDULE_ALARMS"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_BODY = "extra_body"
         const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
+        const val EXTRA_SPEAK_TEXT = "extra_speak_text"
     }
 }

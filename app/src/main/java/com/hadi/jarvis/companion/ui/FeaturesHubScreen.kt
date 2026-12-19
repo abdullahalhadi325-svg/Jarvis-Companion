@@ -2,7 +2,6 @@ package com.hadi.jarvis.companion.ui
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,12 +15,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -75,7 +75,7 @@ fun FeaturesHubScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 860.dp)
+                .widthIn(max = 680.dp)
                 .weight(1f),
         ) {
             Row(
@@ -92,13 +92,13 @@ fun FeaturesHubScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "All 12 capabilities, live status & instant toggles",
+                        text = "Tap any row to open controls & real status",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 GlassBadge(
-                    text = "$activeCount active",
+                    text = "$activeCount on",
                     color = JarvisColors.AccentGold,
                 )
             }
@@ -108,17 +108,17 @@ fun FeaturesHubScreen(
                 onValueChange = { query = it },
                 placeholder = {
                     Text(
-                        text = "Search features (prayer, focus, ledger…)",
+                        text = "Search features…",
                         color = JarvisColors.TextMuted,
                     )
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(JarvisRadius.xl),
+                shape = RoundedCornerShape(JarvisRadius.md),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = JarvisColors.AccentGold.copy(alpha = 0.6f),
-                    unfocusedBorderColor = JarvisColors.GlassBorder,
-                    focusedContainerColor = JarvisColors.GlassBase.copy(alpha = 0.7f),
-                    unfocusedContainerColor = JarvisColors.GlassBase.copy(alpha = 0.55f),
+                    focusedBorderColor = JarvisColors.AccentGold,
+                    unfocusedBorderColor = JarvisColors.Outline,
+                    focusedContainerColor = JarvisColors.Surface,
+                    unfocusedContainerColor = JarvisColors.Surface,
                     focusedTextColor = JarvisColors.TextPrimary,
                     unfocusedTextColor = JarvisColors.TextPrimary,
                     cursorColor = JarvisColors.AccentGold,
@@ -150,56 +150,50 @@ fun FeaturesHubScreen(
                 }
             }
 
-            BoxWithConstraints(modifier = Modifier.weight(1f)) {
-                val columns = if (maxWidth >= 620.dp) 3 else 2
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(columns),
-                    verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
-                    horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
-                    contentPadding = PaddingValues(bottom = 110.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .navigationBarsPadding()
-                        .testTag("features_grid"),
-                ) {
-                    if (filtered.isEmpty()) {
-                        item(span = { GridItemSpan(columns) }) {
-                            GlassEmptyState(
-                                icon = JarvisIcons.Features,
-                                title = "No matching features",
-                                description = "Clear the search filter to browse all 12 Jarvis capabilities.",
-                                actionLabel = "Show all",
-                                onAction = {
-                                    query = ""
-                                    selectedCategory = null
-                                },
-                            )
-                        }
-                    } else {
-                        items(filtered, key = { it.id.name }) { meta ->
-                            val isOn = enabledFlags[meta.id] ?: false
-                            val status = statuses[meta.id] ?: "Ready"
-                            FeatureGridCard(
-                                meta = meta,
-                                icon = featureIconFor(meta.id),
-                                status = status,
-                                enabled = isOn,
-                                onClick = { onOpenFeature(meta.id) },
-                                onToggle = { checked -> onToggleFeature(meta.id, checked) },
-                            )
-                        }
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+                contentPadding = PaddingValues(bottom = 96.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .navigationBarsPadding()
+                    .testTag("features_list"),
+            ) {
+                if (filtered.isEmpty()) {
+                    item {
+                        GlassEmptyState(
+                            icon = JarvisIcons.Features,
+                            title = "No matching features",
+                            description = "Clear the search filter to browse all 12 Jarvis capabilities.",
+                            actionLabel = "Show all",
+                            onAction = {
+                                query = ""
+                                selectedCategory = null
+                            },
+                        )
                     }
-                    item(span = { GridItemSpan(columns) }) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                } else {
+                    items(filtered, key = { it.id.name }) { meta ->
+                        val isOn = enabledFlags[meta.id] ?: false
+                        val status = statuses[meta.id] ?: "Ready"
+                        FeatureListRow(
+                            meta = meta,
+                            icon = featureIconFor(meta.id),
+                            status = status,
+                            enabled = isOn,
+                            onClick = { onOpenFeature(meta.id) },
+                            onToggle = { checked -> onToggleFeature(meta.id, checked) },
+                        )
                     }
                 }
+                item { Spacer(modifier = Modifier.height(8.dp)) }
             }
         }
     }
 }
 
 @Composable
-private fun FeatureGridCard(
+private fun FeatureListRow(
     meta: FeatureTileMeta,
     icon: ImageVector,
     status: String,
@@ -208,14 +202,14 @@ private fun FeatureGridCard(
     onToggle: (Boolean) -> Unit,
 ) {
     GlassCard(
-        accentBorder = enabled,
+        accentBorder = false,
         onClick = onClick,
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         modifier = Modifier.testTag("feature_tile_${meta.id.name.lowercase()}"),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassIconBadge(
@@ -223,6 +217,22 @@ private fun FeatureGridCard(
                 tint = if (enabled) JarvisColors.AccentGold else JarvisColors.TextSecondary,
                 size = 38.dp,
             )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = meta.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (enabled) JarvisColors.AccentGoldSoft else JarvisColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (meta.supportsToggle) {
                 Switch(
                     checked = enabled,
@@ -233,31 +243,14 @@ private fun FeatureGridCard(
                         uncheckedTrackColor = JarvisColors.SurfaceElevated,
                     ),
                 )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = JarvisColors.TextMuted,
+                )
             }
         }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = meta.title,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = meta.shortDescription,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = status,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (enabled) JarvisColors.AccentGoldSoft else JarvisColors.TextMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
