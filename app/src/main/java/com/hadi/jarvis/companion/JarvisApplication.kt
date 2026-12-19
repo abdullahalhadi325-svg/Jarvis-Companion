@@ -1024,6 +1024,13 @@ private class AppSpeechSpikeCoordinator(
         refreshActiveFlags()
     }
 
+    override fun cancelModelTask(id: String) {
+        transferJobs[id]?.cancel()
+        transferJobs.remove(id)
+        measurementLog.log("MODEL", "Cancelled task for $id")
+        loadInitialManifest()
+    }
+
     // Final3: Verify really hashes the payload and updates the row state.
     override fun verifyModel(id: String) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
@@ -3898,6 +3905,21 @@ private class AppPermissionWizardHost(
         _steps.value = buildUi()
     }
 
+    private val _feedback = MutableStateFlow<String?>(null)
+    override val feedbackMessage: StateFlow<String?> = _feedback.asStateFlow()
+
+    override fun dismissFeedback() {
+        _feedback.value = null
+    }
+
+    override fun openAppDetails() {
+        val pkgUri = Uri.fromParts("package", appContext.packageName, null)
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        val ok = runCatching { appContext.startActivity(intent) }.isSuccess
+        _feedback.value = if (ok) null else "Could not open App info on this phone."
+    }
+
     override fun openStepSettings(stepId: String) {
         val id = runCatching { WizardStepId.valueOf(stepId) }.getOrNull() ?: return
         val pkgUri = Uri.fromParts("package", appContext.packageName, null)
@@ -3945,6 +3967,7 @@ private class AppPermissionWizardHost(
                 appDetailsIntent,
             )
             WizardStepId.BATTERY_EXEMPTION -> listOf(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri),
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                 appDetailsIntent,
             )
@@ -4043,6 +4066,8 @@ private class AppPermissionWizardHost(
             statusLabel = snap.status.name.replace('_', ' '),
             isGranted = snap.status == WizardStepStatus.GRANTED,
             actionLabel = snap.actionLabel,
+            optional = snap.definition.optional,
+            isManualCheck = snap.status == WizardStepStatus.MANUAL_CHECK,
         )
     }
 }
