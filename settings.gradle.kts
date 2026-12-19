@@ -35,10 +35,10 @@ gradle.buildFinished {
         var cause: Throwable? = failure
         var depth = 0
         while (cause != null && depth < 6) {
-            val msg = (cause.message ?: cause.javaClass.name)
-                .replace("\n", " | ")
-                .take(3500)
-            println("::error::BUILD_FAILURE[$depth] $msg")
+            val msg = (cause.message ?: cause.javaClass.name).take(6000)
+            msg.lineSequence().filter { it.isNotBlank() }.take(25).forEach { line ->
+                println("::error::BUILD_FAILURE[$depth] " + line.take(900))
+            }
             cause = cause.cause
             depth++
         }
