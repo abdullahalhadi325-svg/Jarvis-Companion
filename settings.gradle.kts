@@ -53,3 +53,35 @@ gradle.buildFinished {
     }
 }
 
+
+// Capture Kotlin compiler "e: file://...:line:col" lines as annotations.
+gradle.projectsEvaluated {
+    val seen = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    val printing = java.util.concurrent.atomic.AtomicBoolean(false)
+    rootProject.subprojects.forEach { project ->
+        project.tasks.matching { it.name == "compileDebugKotlin" }.configureEach {
+            val task = this
+            task.doFirst {
+                val listener = org.gradle.api.logging.StandardOutputListener { message ->
+                    if (printing.get()) return@StandardOutputListener
+                    val text = message.toString()
+                    text.lineSequence().forEach { line ->
+                        val trimmed = line.trim()
+                        if ((trimmed.startsWith("e: file") || trimmed.startsWith("e: /")) &&
+                            seen.add(trimmed) && seen.size <= 20
+                        ) {
+                            printing.set(true)
+                            try {
+                                println("::error::KERR " + trimmed.take(900))
+                            } finally {
+                                printing.set(false)
+                            }
+                        }
+                    }
+                }
+                task.logging.addStandardOutputListener(listener)
+                task.logging.addStandardErrorListener(listener)
+            }
+        }
+    }
+}
