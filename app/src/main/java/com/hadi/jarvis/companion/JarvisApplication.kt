@@ -345,6 +345,7 @@ class JarvisApplication :
             stopPhase1TalkInsideQueue = {
                 stopPhase1TalkInsideArbiter("Speech Spike মাইক্রোফোন ব্যবহার করছে।")
             },
+            activeModelPrefs = getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE),
         )
         speechSpikeHost = speechCoordinator
 
@@ -3649,10 +3650,13 @@ private class AppPermissionWizardHost(
                 if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                     WizardStepStatus.GRANTED
                 } else WizardStepStatus.DENIED
-            WizardStepId.NOTIFICATIONS ->
-                if (Build.VERSION.SDK_INT < 33 ||
+            WizardStepId.NOTIFICATIONS -> {
+                val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                val osEnabled = nm?.areNotificationsEnabled() == true
+                val runtimeOk = Build.VERSION.SDK_INT < 33 ||
                     ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-                ) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+                if (osEnabled && runtimeOk) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
+            }
             WizardStepId.OVERLAY ->
                 if (isOverlayAllowed(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             WizardStepId.EXACT_ALARMS ->
@@ -3668,14 +3672,9 @@ private class AppPermissionWizardHost(
                 val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 if (pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             }
-            WizardStepId.HUAWEI_APP_LAUNCH -> {
-                val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
-                if (prefs.getBoolean("huawei_app_launch_checked", false)) {
-                    WizardStepStatus.GRANTED
-                } else {
-                    WizardStepStatus.MANUAL_CHECK
-                }
-            }
+            // EMUI exposes no API to verify App Launch state; never claim
+            // GRANTED for this step. The guide stays available to re-check.
+            WizardStepId.HUAWEI_APP_LAUNCH -> WizardStepStatus.MANUAL_CHECK
             WizardStepId.USAGE_ACCESS ->
                 if (isUsageAccessGranted(appContext)) WizardStepStatus.GRANTED else WizardStepStatus.DENIED
             WizardStepId.NOTIFICATION_LISTENER ->
@@ -3711,8 +3710,6 @@ private class AppPermissionWizardHost(
             .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
 
         if (id == WizardStepId.HUAWEI_APP_LAUNCH) {
-            val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
-            prefs.edit().putBoolean("huawei_app_launch_checked", true).apply()
             val huaweiIntents = listOf(
                 Intent().setClassName(
                     "com.huawei.systemmanager",
