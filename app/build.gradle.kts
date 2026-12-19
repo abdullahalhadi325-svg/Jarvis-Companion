@@ -1,4 +1,3 @@
-import groovy.json.JsonSlurper
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -116,49 +115,54 @@ abstract class FetchSherpaAarTask : DefaultTask() {
       return
     }
 
-    val releaseApiUrl = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/$tag"
-    val apiConn = openConnection(releaseApiUrl, "application/vnd.github+json")
-    val apiCode = apiConn.responseCode
-    if (apiCode !in 200..299) {
-      val errBody = apiConn.errorStream?.bufferedReader()?.readText()?.take(500).orEmpty()
-      apiConn.disconnect()
-      throw GradleException(
-        "fetchSherpaAar failed querying $releaseApiUrl: HTTP $apiCode ${apiConn.responseMessage} $errBody",
-      )
-    }
-    val releaseJson = apiConn.inputStream.bufferedReader().use { it.readText() }
-    apiConn.disconnect()
-
-    @Suppress("UNCHECKED_CAST")
-    val releaseMap = JsonSlurper().parseText(releaseJson) as Map<String, Any?>
-    @Suppress("UNCHECKED_CAST")
-    val assets = (releaseMap["assets"] as? List<Map<String, Any?>>).orEmpty()
+    // Direct release-asset download (no GitHub API call: the unauthenticated
+    // API rate limit made CI flaky with HTTP 403). Asset name is pinned by
+    // size + SHA-256 below, so trying the two known names is safe.
     val bareVersion = tag.removePrefix("v")
-    val preferredNames = setOf("sherpa-onnx-$bareVersion.aar", "sherpa-onnx-$tag.aar")
-    val aarAsset = assets.firstOrNull { (it["name"] as? String) in preferredNames }
-      ?: throw GradleException(
-        "fetchSherpaAar failed: expected standard AAR (${preferredNames.joinToString(" or ")}) not found in k2-fsa/sherpa-onnx release $tag",
-      )
+    val candidateUrls = listOf(
+      "https://github.com/k2-fsa/sherpa-onnx/releases/download/$tag/sherpa-onnx-$bareVersion.aar",
+      "https://github.com/k2-fsa/sherpa-onnx/releases/download/$tag/sherpa-onnx-$tag.aar",
+    )
+    var downloadUrl: String? = null
+    var lastError: String? = null
+    for (candidate in candidateUrls) {
+      var attempt = 0
+      while (attempt < 3 && downloadUrl == null) {
+        attempt++
+        try {
+          val probe = openConnection(candidate, "application/octet-stream")
+          val code = probe.responseCode
+          probe.disconnect()
+          if (code in 200..299) {
+            downloadUrl = candidate
+          } else {
+            lastError = "HTTP $code from $candidate"
+            if (code == 404) break
+          }
+        } catch (e: Exception) {
+          lastError = "${e.javaClass.simpleName}: ${e.message} from $candidate"
+        }
+        if (downloadUrl == null && attempt < 3) Thread.sleep(2_000L * attempt)
+      }
+      if (downloadUrl != null) break
+    }
+    val resolvedUrl = downloadUrl ?: throw GradleException(
+      "fetchSherpaAar failed: could not reach sherpa-onnx $tag AAR via direct download URL ($lastError)",
+    )
 
-    val downloadUrl = (aarAsset["browser_download_url"] as? String)
-      ?.takeIf { it.isNotBlank() }
-      ?: throw GradleException(
-        "fetchSherpaAar failed: missing browser_download_url on asset ${aarAsset["name"]}",
-      )
-
-    logger.lifecycle("fetchSherpaAar resolved URL: $downloadUrl")
+    logger.lifecycle("fetchSherpaAar direct URL: $resolvedUrl")
 
     targetFile.parentFile.mkdirs()
     val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
     if (partFile.exists()) partFile.delete()
 
-    val dlConn = openConnection(downloadUrl, "application/octet-stream")
+    val dlConn = openConnection(resolvedUrl, "application/octet-stream")
     val dlCode = dlConn.responseCode
     if (dlCode !in 200..299) {
       val errBody = dlConn.errorStream?.bufferedReader()?.readText()?.take(500).orEmpty()
       dlConn.disconnect()
       throw GradleException(
-        "fetchSherpaAar download failed from $downloadUrl: HTTP $dlCode ${dlConn.responseMessage} $errBody",
+        "fetchSherpaAar download failed from $resolvedUrl: HTTP $dlCode ${dlConn.responseMessage} $errBody",
       )
     }
 
@@ -171,14 +175,14 @@ abstract class FetchSherpaAarTask : DefaultTask() {
 
     if (!partFile.exists() || partFile.length() == 0L) {
       partFile.delete()
-      throw GradleException("fetchSherpaAar failed: downloaded file from $downloadUrl is empty")
+      throw GradleException("fetchSherpaAar failed: downloaded file from $resolvedUrl is empty")
     }
 
     val mismatch = verifyArtifact(partFile, pinnedSize, pinnedSha256)
     if (mismatch != null) {
       partFile.delete()
       throw GradleException(
-        "fetchSherpaAar downloaded artifact verification failed from $downloadUrl: $mismatch",
+        "fetchSherpaAar downloaded artifact verification failed from $resolvedUrl: $mismatch",
       )
     }
 
@@ -214,6 +218,12 @@ abstract class FetchSherpaAarTask : DefaultTask() {
         readTimeout = 180_000
         setRequestProperty("User-Agent", "JarvisCompanion-Gradle")
         setRequestProperty("Accept", accept)
+        // Use the CI token when available (raises rate limits); never send
+        // it to the redirect target host.
+        val token = System.getenv("GITHUB_TOKEN")
+        if (!token.isNullOrBlank() && URI(currentUrl).host == "github.com") {
+          setRequestProperty("Authorization", "Bearer $token")
+        }
       }
       val code = conn.responseCode
       if (code in 301..308) {
