@@ -849,8 +849,7 @@ class JarvisApplication :
         JarvisNotificationListenerService.bind(
             hub = notificationHub,
             layerEnabled = {
-                layerGate.snapshot().firstOrNull { it.id == LayerId.NOTIFICATIONS }?.state ==
-                    LayerState.ENABLED
+                layerGate.state(LayerId.NOTIFICATIONS).enabled
             },
             isQuietHours = {
                 val start = companionPrefsForListener.getInt("quiet_start_hour", 23)
