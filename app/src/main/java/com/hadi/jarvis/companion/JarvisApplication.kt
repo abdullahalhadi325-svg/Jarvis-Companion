@@ -3927,6 +3927,9 @@ private class AppBrainModelsHost(
                 testNotes.value = testNotes.value + (id to (loaded to
                     if (loaded) "Test passed: verified and loaded in RAM, ready to answer."
                     else "Test failed: verified but native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
+            } catch (ce: kotlinx.coroutines.CancellationException) { throw ce
+            } catch (e: Throwable) {
+                testNotes.value = testNotes.value + (id to (false to "Test failed: ${e.message ?: e::class.java.simpleName}"))
             } finally {
                 testingIds.value = testingIds.value - id
                 refreshUi()
@@ -3950,6 +3953,9 @@ private class AppBrainModelsHost(
                 testNotes.value = testNotes.value + (id to (loaded to
                     if (loaded) "Active: loaded in RAM, ready to answer."
                     else "Use failed: native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
+            } catch (ce: kotlinx.coroutines.CancellationException) { throw ce
+            } catch (e: Throwable) {
+                testNotes.value = testNotes.value + (id to (false to "Use failed: ${e.message ?: e::class.java.simpleName}"))
             } finally {
                 activatingIds.value = activatingIds.value - id
                 refreshUi()

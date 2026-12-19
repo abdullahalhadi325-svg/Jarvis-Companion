@@ -47,6 +47,7 @@ internal class SherpaSpeechEngine(
     private val nativeLock = Any()
     private val jobLock = Any()
     private val micMutex = Mutex()
+    private val ttsSpeakMutex = Mutex()
     private var releaseJob: Job? = null
     private var releaseEpoch: Long = 0L
 
@@ -117,7 +118,7 @@ internal class SherpaSpeechEngine(
                                         joiner = files.joiner.absolutePath,
                                     ),
                                     tokens = files.tokens.absolutePath,
-                                    numThreads = 2,
+                                    numThreads = 1,
                                     debug = false,
                                     provider = "cpu",
                                 ),
@@ -256,7 +257,7 @@ internal class SherpaSpeechEngine(
                                         joiner = sttFiles.joiner.absolutePath,
                                     ),
                                     tokens = sttFiles.tokens.absolutePath,
-                                    numThreads = 2,
+                                    numThreads = 1,
                                     debug = false,
                                     provider = "cpu",
                                 ),
@@ -335,6 +336,15 @@ internal class SherpaSpeechEngine(
         espeakDataDir: File,
         text: String,
         onEvent: (TtsEngineEvent) -> Unit,
+    ) = ttsSpeakMutex.withLock {
+        speakTtsLocked(ttsDir, espeakDataDir, text, onEvent)
+    }
+
+    private suspend fun speakTtsLocked(
+        ttsDir: File,
+        espeakDataDir: File,
+        text: String,
+        onEvent: (TtsEngineEvent) -> Unit,
     ) {
         val startEpoch = snapshotAndAwaitPendingRelease()
         stopTts()
@@ -382,7 +392,7 @@ internal class SherpaSpeechEngine(
                                     noiseScaleW = 0.8f,
                                     lengthScale = 1.0f,
                                 ),
-                                numThreads = 2,
+                                numThreads = 1,
                                 debug = false,
                                 provider = "cpu",
                             ),
@@ -743,79 +753,69 @@ internal class SherpaSpeechEngine(
         onEvent: (TtsEngineEvent) -> Unit,
     ) {
         var audioTrack: AudioTrack? = null
-        var firstAudioLogged = false
         var totalSamples = 0
         val sampleRate = tts.sampleRate()
-
         try {
+            // Generate fully first: callback only copies chunks, no Android
+            // API inside the JNI callback (crash/silent-failure guard).
+            val chunks = mutableListOf<FloatArray>()
             tts.generateWithCallback(text, 0, (1.0f / ttsSpeed.coerceIn(0.6f, 1.6f))) { chunk ->
-                if (ttsCancelled.get()) {
-                    return@generateWithCallback 0
-                }
-                if (chunk.isNotEmpty()) {
-                    if (audioTrack == null) {
-                        val minBuf = AudioTrack.getMinBufferSize(
-                            sampleRate,
-                            AudioFormat.CHANNEL_OUT_MONO,
-                            AudioFormat.ENCODING_PCM_FLOAT,
-                        )
-                        val bufSize = maxOf(minBuf, chunk.size * 4 * 2)
-                        val createdTrack = AudioTrack.Builder()
-                            .setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .build(),
-                            )
-                            .setAudioFormat(
-                                AudioFormat.Builder()
-                                    .setSampleRate(sampleRate)
-                                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                    .build(),
-                            )
-                            .setBufferSizeInBytes(bufSize)
-                            .setTransferMode(AudioTrack.MODE_STREAM)
-                            .build()
-                        createdTrack.play()
-                        audioTrack = createdTrack
-                        activeAudioTrack = createdTrack
-                    }
-                    if (!firstAudioLogged) {
-                        firstAudioLogged = true
-                        val latencyMs = (nanoTimeSource() - tapStartNanos) / 1_000_000.0
-                        onEvent(TtsEngineEvent.FirstAudioOutput(latencyMs, sampleRate))
-                    }
-                    var sumSq = 0.0
-                    for (sample in chunk) {
-                        val s = sample.toDouble()
-                        sumSq += s * s
-                    }
-                    val rms = kotlin.math.sqrt(sumSq / chunk.size.toDouble()).toFloat()
-                    onTtsLevel((rms * 3.2f).coerceIn(0f, 1f))
-                    audioTrack?.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                    totalSamples += chunk.size
-                }
+                if (ttsCancelled.get()) return@generateWithCallback 0
+                if (chunk.isNotEmpty()) chunks.add(chunk.copyOf())
                 if (ttsCancelled.get()) 0 else 1
             }
-
-            if (ttsCancelled.get()) {
-                onEvent(TtsEngineEvent.Stopped())
-            } else if (totalSamples == 0) {
-                onEvent(TtsEngineEvent.Failed("TTS generated 0 audio samples"))
-            } else {
-                onEvent(TtsEngineEvent.Completed(totalSamples))
+            totalSamples = chunks.sumOf { it.size }
+            if (ttsCancelled.get()) { onEvent(TtsEngineEvent.Stopped()); return }
+            if (totalSamples == 0) { onEvent(TtsEngineEvent.Failed("TTS generated 0 audio samples")); return }
+            var peak = 0f
+            for (c in chunks) for (v in c) { val a = kotlin.math.abs(v); if (a > peak) peak = a }
+            if (peak < 0.001f) { onEvent(TtsEngineEvent.Failed("TTS generated silent audio (peak $peak)")); return }
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+            if (minBuf <= 0) { onEvent(TtsEngineEvent.Failed("AudioTrack min buffer failed ($minBuf)")); return }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate)
+                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM).build()
+            audioTrack = track; activeAudioTrack = track
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                onEvent(TtsEngineEvent.Failed("AudioTrack not initialized")); return
             }
+            track.setVolume(1.0f); track.play()
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                onEvent(TtsEngineEvent.Failed("AudioTrack did not start playing")); return
+            }
+            var written = 0; var first = true
+            for (chunk in chunks) {
+                if (ttsCancelled.get()) break
+                var off = 0
+                while (off < chunk.size && !ttsCancelled.get()) {
+                    val n = track.write(chunk, off, chunk.size - off, AudioTrack.WRITE_BLOCKING)
+                    if (n <= 0) throw IllegalStateException("AudioTrack write failed ($n)")
+                    off += n; written += n
+                    if (first) { first = false
+                        onEvent(TtsEngineEvent.FirstAudioOutput((nanoTimeSource()-tapStartNanos)/1_000_000.0, sampleRate)) }
+                }
+                var sumSq = 0.0; for (v in chunk) sumSq += v.toDouble()*v
+                onTtsLevel((kotlin.math.sqrt(sumSq/chunk.size).toFloat()*3.2f).coerceIn(0f,1f))
+            }
+            // Drain: wait until speaker actually played written samples.
+            val deadline = System.currentTimeMillis() + (written * 1000L / sampleRate) + 3000L
+            while (!ttsCancelled.get() && track.playbackHeadPosition < written &&
+                   System.currentTimeMillis() < deadline) { Thread.sleep(20) }
+            if (ttsCancelled.get()) onEvent(TtsEngineEvent.Stopped())
+            else onEvent(TtsEngineEvent.Completed(written))
         } catch (ce: CancellationException) {
-            onEvent(TtsEngineEvent.Stopped())
-            throw ce
+            onEvent(TtsEngineEvent.Stopped()); throw ce
         } catch (t: Throwable) {
             onEvent(TtsEngineEvent.Failed(t.message ?: t::class.java.simpleName))
         } finally {
-            onTtsLevel(0f)
-            activeAudioTrack = null
-            runCatching { audioTrack?.stop() }
-            runCatching { audioTrack?.release() }
+            onTtsLevel(0f); activeAudioTrack = null
+            runCatching { audioTrack?.stop() }; runCatching { audioTrack?.release() }
         }
     }
 

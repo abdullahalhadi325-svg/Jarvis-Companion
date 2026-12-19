@@ -15,6 +15,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed class BrainModelState {
@@ -42,6 +44,7 @@ class BrainModelManager(
 
     private val modelsDir = File(filesDir, "models").apply { mkdirs() }
     private val _modelStates = MutableStateFlow<Map<String, BrainModelState>>(emptyMap())
+    private val swapMutex = Mutex()
     val modelStates: StateFlow<Map<String, BrainModelState>> = _modelStates.asStateFlow()
 
     private val catalogMap: Map<String, ModelManifestEntry> = manifestEntries.associateBy { it.id }
@@ -400,6 +403,11 @@ class BrainModelManager(
     }
 
     suspend fun swapToModel(
+        targetModelId: String,
+        onCaption: ((String) -> Unit)? = null,
+    ): Boolean = swapMutex.withLock { swapToModelLocked(targetModelId, onCaption) }
+
+    private suspend fun swapToModelLocked(
         targetModelId: String,
         onCaption: ((String) -> Unit)? = null,
     ): Boolean {
