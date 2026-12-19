@@ -86,20 +86,14 @@ gradle.projectsEvaluated {
     }
 }
 
-// Surface failing unit-test names as annotations.
-gradle.projectsEvaluated {
-    rootProject.subprojects.forEach { project ->
-        project.tasks.matching { it.name == "testDebugUnitTest" }.configureEach {
-            doLast {
-                val dir = project.layout.buildDirectory.dir("test-results/testDebugUnitTest").get().asFile
-                dir.listFiles { f -> f.name.endsWith(".xml") }?.forEach { f ->
-                    val text = f.readText()
-                    Regex("""<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error) message="([^"]*)"""")
-                        .findAll(text).forEach { m ->
-                            println("::error::TESTFAIL ${m.groupValues[2]}.${m.groupValues[1]} :: ${m.groupValues[4].take(500)}")
-                        }
-                }
+// Surface failing unit-test names as annotations (buildFinished runs on failure too).
+gradle.buildFinished {
+    val dir = File(rootDir, "app/build/test-results/testDebugUnitTest")
+    dir.listFiles { f -> f.name.endsWith(".xml") }?.forEach { f ->
+        val text = f.readText()
+        Regex("""<testcase name="([^"]+)" classname="([^"]+)"[^>]*>\s*<(failure|error) message="([^"]*)""")
+            .findAll(text).forEach { m ->
+                println("::error::TESTFAIL ${m.groupValues[2]}.${m.groupValues[1]} :: ${m.groupValues[4].take(500)}")
             }
-        }
     }
 }
