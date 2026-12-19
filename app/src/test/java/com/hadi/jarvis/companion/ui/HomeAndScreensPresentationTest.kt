@@ -261,7 +261,7 @@ class HomeAndScreensPresentationTest {
         assertNull(downloadingUnknown.determinateProgress)
 
         val verifying = ModelsPresentation.buildRow(baseEntry.copy(status = SpikeModelStatus.Verifying))
-        assertEquals("Verifying", verifying.stateLabel)
+        assertEquals("Verifying…", verifying.stateLabel)
         assertTrue(verifying.isBusy)
 
         val extracting = ModelsPresentation.buildRow(baseEntry.copy(status = SpikeModelStatus.Extracting))
@@ -273,7 +273,9 @@ class HomeAndScreensPresentationTest {
         assertEquals(ModelRowTone.VERIFIED, verified.tone)
         assertEquals(ModelActionKind.NONE, verified.actionKind)
 
-        val unverified = ModelsPresentation.buildRow(baseEntry.copy(status = SpikeModelStatus.ReadyUnverified("abc")))
+        val unverified = ModelsPresentation.buildRow(
+            baseEntry.copy(status = SpikeModelStatus.ReadyUnverified("abc"), hasExpectedSha256 = true),
+        )
         assertEquals("Ready (unverified)", unverified.stateLabel)
         assertEquals(ModelRowTone.UNVERIFIED, unverified.tone)
         assertFalse(unverified.stateLabel.equals("Ready (verified)", ignoreCase = true))
