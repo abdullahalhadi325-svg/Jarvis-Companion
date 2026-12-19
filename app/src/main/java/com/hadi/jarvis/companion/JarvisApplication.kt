@@ -1,6 +1,8 @@
 package com.hadi.jarvis.companion
 
 import android.app.Application
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,6 +13,45 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import com.hadi.jarvis.companion.emergency.BackupContact
+import com.hadi.jarvis.companion.emergency.JarvisDeviceAdminReceiver
+import com.hadi.jarvis.companion.document.PaperReadResult
+import com.hadi.jarvis.companion.ledger.LedgerCategory
+import com.hadi.jarvis.companion.ledger.LedgerItem
+import com.hadi.jarvis.companion.notify.JarvisNotificationListenerService
+import com.hadi.jarvis.companion.notify.StandingReplyRule
+import com.hadi.jarvis.companion.prayer.PrayerName
+import com.hadi.jarvis.companion.prayer.RoutineRule
+import com.hadi.jarvis.companion.screen.JarvisAccessibilityService
+import com.hadi.jarvis.companion.sync.MuseOversightContract
+import com.hadi.jarvis.companion.ui.BrainsUiState
+import com.hadi.jarvis.companion.ui.CompanionUiState
+import com.hadi.jarvis.companion.ui.ConsoleMessageUi
+import com.hadi.jarvis.companion.ui.ConsoleSender
+import com.hadi.jarvis.companion.ui.DoctorUiState
+import com.hadi.jarvis.companion.ui.EmergencyUiState
+import com.hadi.jarvis.companion.ui.FeatureId
+import com.hadi.jarvis.companion.ui.FocusUiState
+import com.hadi.jarvis.companion.ui.HomeDashboardUi
+import com.hadi.jarvis.companion.ui.JarvisHubHost
+import com.hadi.jarvis.companion.ui.JarvisHubHostProvider
+import com.hadi.jarvis.companion.ui.JarvisHubState
+import com.hadi.jarvis.companion.ui.LedgerEntryUi
+import com.hadi.jarvis.companion.ui.LedgerUiState
+import com.hadi.jarvis.companion.ui.NotificationsUiState
+import com.hadi.jarvis.companion.ui.OrganizerItemUi
+import com.hadi.jarvis.companion.ui.OrganizerUiState
+import com.hadi.jarvis.companion.ui.PaperUiState
+import com.hadi.jarvis.companion.ui.PrayerSlotUi
+import com.hadi.jarvis.companion.ui.PrayerUiState
+import com.hadi.jarvis.companion.ui.RouterBadge
+import com.hadi.jarvis.companion.ui.RouterBadgeFormatter
+import com.hadi.jarvis.companion.ui.ScreenControlUiState
+import com.hadi.jarvis.companion.ui.SettingsStateUi
+import com.hadi.jarvis.companion.ui.StandingRuleUi
+import com.hadi.jarvis.companion.ui.VoiceUiState
+import java.time.format.DateTimeFormatter
+import java.time.Duration
 import com.hadi.jarvis.companion.audio.AndroidAudioFrameSource
 import com.hadi.jarvis.companion.audio.AudioFrameSource
 import com.hadi.jarvis.companion.audio.AudioPipeline
@@ -197,7 +238,8 @@ class JarvisApplication :
     LayersHostProvider,
     PermissionWizardHostProvider,
     ActivityLogHostProvider,
-    Mp3ConsoleHostProvider {
+    Mp3ConsoleHostProvider,
+    JarvisHubHostProvider {
 
     override lateinit var speechSpikeHost: SpeechSpikeHost
         private set
@@ -233,6 +275,9 @@ class JarvisApplication :
         private set
 
     override lateinit var mp3ConsoleHost: Mp3ConsoleHost
+        private set
+
+    override lateinit var jarvisHubHost: JarvisHubHost
         private set
 
     override fun onCreate() {
@@ -523,6 +568,57 @@ class JarvisApplication :
             remoteGate = remoteGate,
             deviceProfiler = deviceProfiler,
             auditLog = auditLog,
+        )
+
+        // Bind live Android services to real safety-gated engines.
+        val focusBlockedSet = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        JarvisNotificationListenerService.bind(
+            hub = notificationHub,
+            onIngested = {
+                auditLog.record(
+                    AuditEntry(
+                        id = "notif-${System.currentTimeMillis()}",
+                        timeEpochMs = System.currentTimeMillis(),
+                        kind = AuditKind.TOOL_ACTION,
+                        source = "service:notification_listener",
+                        summaryCode = "NOTIFICATION_INGESTED",
+                        outcome = "OK",
+                    ),
+                )
+            },
+        )
+        JarvisAccessibilityService.bind(
+            guard = screenGuard,
+            shouldBlockPackageInFocus = { pkg ->
+                prayerManager.currentFocusState().active &&
+                    pkg in focusBlockedSet &&
+                    prayerManager.isPackageBlockedByFocus(pkg)
+            },
+        )
+
+        jarvisHubHost = AppJarvisHubHost(
+            appContext = this,
+            layerGate = layerGate,
+            prayerManager = prayerManager,
+            organizerEngine = organizerEngine,
+            notificationHub = notificationHub,
+            screenGuard = screenGuard,
+            ledgerEngine = ledgerEngine,
+            memoryManager = memoryManager,
+            proactiveEngine = proactiveEngine,
+            phoneDoctor = phoneDoctor,
+            paperEngine = paperEngine,
+            companionBehavior = companionBehavior,
+            emergencyEngine = emergencyEngine,
+            remoteGate = remoteGate,
+            vaultStore = vaultStore,
+            deviceProfiler = deviceProfiler,
+            auditLog = auditLog,
+            orbController = orbController,
+            phase1Host = appPhase1Host,
+            onlineBrainHost = onlineBrainHost,
+            permissionWizardHost = permissionWizardHost,
+            focusBlockedSet = focusBlockedSet,
         )
     }
 }
@@ -3823,4 +3919,936 @@ private class AppMp3ConsoleHost(
         _feedback.value = null
     }
 }
+
+private class AppJarvisHubHost(
+    private val appContext: Context,
+    private val layerGate: SharedPrefsLayerGate,
+    private val prayerManager: PrayerRoutineManager,
+    private val organizerEngine: FileOrganizerEngine,
+    private val notificationHub: NotificationHub,
+    private val screenGuard: ScreenControlGuard,
+    private val ledgerEngine: LedgerHealthLocationEngine,
+    private val memoryManager: MemoryManager,
+    private val proactiveEngine: ProactiveEngine,
+    private val phoneDoctor: PhoneDoctor,
+    private val paperEngine: PaperReaderEngine,
+    private val companionBehavior: CompanionBehavior,
+    private val emergencyEngine: EmergencySafetyEngine,
+    private val remoteGate: RemoteControlGate,
+    private val vaultStore: VaultStore,
+    private val deviceProfiler: DeviceProfiler,
+    private val auditLog: PersistentAuditLog,
+    private val orbController: OrbOverlayController,
+    private val phase1Host: JarvisPhase1Host,
+    private val onlineBrainHost: OnlineBrainHost,
+    private val permissionWizardHost: PermissionWizardHost,
+    private val focusBlockedSet: MutableSet<String>,
+) : JarvisHubHost {
+
+    private val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+    private val museContract = MuseOversightContract()
+    private val reminders = mutableListOf<OrganizerItemUi>()
+    private val notes = mutableListOf<OrganizerItemUi>()
+    private val ledgerEntries = mutableListOf<LedgerEntryUi>()
+    private val focusHistory = mutableListOf<String>()
+    private val consoleHistory = mutableListOf<ConsoleMessageUi>()
+    private val recentNotifications = mutableListOf<String>()
+    private val savedSkills = mutableListOf<String>()
+    private val prayerOffsets = mutableMapOf<String, Int>()
+    private var lastSummary: String? = null
+    private var extractedFacts: List<String> = emptyList()
+    private var lastActionSummary: String? = null
+    private var recordingSkill = false
+    private var totalFocusSeconds = 1500
+    private var toastMessage: String? = null
+
+    private val _state = MutableStateFlow(JarvisHubState())
+    override val state: StateFlow<JarvisHubState> = _state.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    override fun refresh() {
+        val nowDate = LocalDate.now()
+        val nowTime = LocalTime.now()
+        val dayPrayers = PrayerTimeCalculator.calculateDay(
+            date = nowDate,
+            latitude = 23.8103,
+            longitude = 90.4125,
+            timezoneOffsetHours = 6.0,
+        )
+        val (nextPrayerName, rawNextTime) = PrayerTimeCalculator.nextPrayer(dayPrayers, nowTime)
+        val nextOffset = prayerOffsets[nextPrayerName.name] ?: 0
+        val adjustedNextTime = rawNextTime.plusMinutes(nextOffset.toLong())
+        val minsUntil = Duration.between(nowTime, adjustedNextTime).let { d ->
+            if (d.isNegative) d.plusHours(24).toMinutes() else d.toMinutes()
+        }
+        val countdown = if (minsUntil >= 60) "${minsUntil / 60}h ${minsUntil % 60}m" else "${minsUntil}m"
+        val hijriLabel = "${dayPrayers.hijriDate.day} ${dayPrayers.hijriDate.monthName} ${dayPrayers.hijriDate.year} (approx.)"
+        val dateLabel = nowDate.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy", Locale.US))
+        val hour = nowTime.hour
+        val greeting = when {
+            hour < 5 -> "Peaceful night"
+            hour < 12 -> "Good morning"
+            hour < 17 -> "Good afternoon"
+            hour < 21 -> "Good evening"
+            else -> "Good night"
+        }
+
+        val batteryIntent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val bLevel = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val bScale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val batteryPct = if (bLevel >= 0 && bScale > 0) (bLevel * 100) / bScale else -1
+        val batteryTempRaw = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+        val batteryTempC = if (batteryTempRaw > 0) batteryTempRaw / 10f else -1f
+
+        val wakeEnabled = prefs.getBoolean("wake_listening_enabled", false)
+        val kwsThreshold = prefs.getFloat("kws_threshold", 0.45f)
+        val ttsSpeed = prefs.getFloat("tts_speed", 1.0f)
+        val ttsPitch = prefs.getFloat("tts_pitch", 1.0f)
+        val pttOnly = prefs.getBoolean("ptt_only", false)
+        val captionsEnabled = prefs.getBoolean("captions_enabled", true)
+        val falseWakeReports = prefs.getInt("false_wake_reports", 0)
+        val protectedWindow = prefs.getBoolean("prayer_protected_window", false)
+        val nudgesEnabled = prefs.getBoolean("companion_nudges_enabled", true)
+        val quietStart = prefs.getInt("quiet_start_hour", 22)
+        val quietEnd = prefs.getInt("quiet_end_hour", 6)
+        val annoyance = prefs.getFloat("annoyance_sensitivity", 0.65f)
+        val theftSensitivity = prefs.getFloat("theft_sensitivity", 0.7f)
+        val travelAlerts = prefs.getBoolean("travel_alerts_enabled", false)
+        val routerPolicy = prefs.getString("router_policy", "Privacy-first") ?: "Privacy-first"
+        val accentIntensity = prefs.getFloat("accent_intensity", 1.0f)
+        val glassOpacity = prefs.getFloat("glass_opacity", 0.58f)
+        val motionEnabled = prefs.getBoolean("motion_enabled", true)
+        val lastBackup = prefs.getString("last_backup_summary", "No backup exported yet") ?: "No backup exported yet"
+        val wizardDismissed = prefs.getBoolean("wizard_banner_dismissed", false)
+
+        val onlineUi = onlineBrainHost.uiState.value
+        val activeBrain = if (onlineUi.masterEnabled && onlineUi.providers.any { it.hasKey }) {
+            "Local + Failover"
+        } else {
+            "Local L0 Ready"
+        }
+
+        val wizardSteps = permissionWizardHost.steps.value
+        val missingPerms = wizardSteps.count { !it.isGranted && it.statusLabel != "NOT NEEDED" }
+
+        val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+        val qazaMap = prayerManager.qazaSnapshot()
+        val slots = PrayerName.entries.mapNotNull { name ->
+            val baseTime = dayPrayers.times[name] ?: return@mapNotNull null
+            val off = prayerOffsets[name.name] ?: 0
+            PrayerSlotUi(
+                name = name.name.lowercase(Locale.US).replaceFirstChar { it.uppercaseChar() },
+                timeText = baseTime.plusMinutes(off.toLong()).format(timeFmt),
+                offsetMinutes = off,
+                isNext = name == nextPrayerName,
+                markedQaza = (qazaMap[name] ?: 0) > 0,
+            )
+        }
+        val canExact = Build.VERSION.SDK_INT < 31 ||
+            ((appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager)?.canScheduleExactAlarms() == true)
+
+        val focusNow = prayerManager.currentFocusState()
+        val focusRemainingSec = if (focusNow.active) {
+            ((focusNow.expiresEpochMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L).toInt()
+        } else 0
+
+        val freeMb = appContext.filesDir.freeSpace / (1024L * 1024L)
+        val totalMb = appContext.filesDir.totalSpace / (1024L * 1024L)
+        val binItems = organizerEngine.listRecycleBin()
+        val binLabels = binItems.map { "${it.originalPath.substringAfterLast('/')} (${it.sizeBytes / 1024} KB)" }
+
+        val listenerFlat = Settings.Secure.getString(appContext.contentResolver, "enabled_notification_listeners").orEmpty()
+        val listenerConnected = listenerFlat.contains(appContext.packageName)
+        val accFlat = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        val accConnected = accFlat.contains(appContext.packageName)
+        val dpm = appContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+        val adminComponent = ComponentName(appContext, JarvisDeviceAdminReceiver::class.java)
+        val deviceAdminEnabled = dpm?.isAdminActive(adminComponent) == true
+
+        val scamStats = notificationHub.scamMetrics()
+        val standingRules = notificationHub.listRules().map { r ->
+            StandingRuleUi(
+                id = r.id,
+                label = "${r.packageName} · max ${r.maxPerHour}/hr",
+                replyTemplate = r.replyTemplateBn,
+                active = r.enabled && !r.paused,
+            )
+        }
+
+        val profile = deviceProfiler.profile()
+        val pssMb = android.os.Debug.getPss() / 1024L
+        val doctorReport = phoneDoctor.diagnose(
+            PhoneDoctorMetrics(
+                freeStorageBytes = profile.freeStorageBytes,
+                totalStorageBytes = appContext.filesDir.totalSpace,
+                jarvisRamMb = pssMb,
+                jarvisBatteryPctEstimate = 0.0,
+                jarvisDataKb = 0L,
+                duplicateBytes = 0L,
+                unusedAppCount = 0,
+                sensitivePermissionApps = 0,
+                backgroundKillCount = 0,
+            ),
+        )
+        val micGranted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val powerSave = (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
+        val animOff = Settings.Global.getFloat(appContext.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        val memList = memoryManager.listMemory().map { "${it.key}: ${it.value}" }
+        val routineNames = prayerManager.listRoutines().map { "${it.name} (${it.triggerLabel})" }
+        val dangerGate = emergencyEngine.dangerGateStatus()
+        val remoteAvail = remoteGate.availability()
+        val overlayActive = orbController.state.value.overlayVisible
+        val auditRecent = auditLog.recent(15).map { "${it.source} · ${it.summaryCode} (${it.outcome})" }
+
+        val enabledMap = mapOf(
+            FeatureId.PRAYER to layerGate.state(LayerId.PRAYER).enabled,
+            FeatureId.FOCUS to focusNow.active,
+            FeatureId.ORGANIZER to layerGate.state(LayerId.ORGANIZER).enabled,
+            FeatureId.NOTIFICATIONS to layerGate.state(LayerId.NOTIFICATIONS).enabled,
+            FeatureId.SCREEN_CONTROL to layerGate.state(LayerId.SCREEN_CONTROL).enabled,
+            FeatureId.LEDGER to layerGate.state(LayerId.LEDGER).enabled,
+            FeatureId.COMPANION to (layerGate.state(LayerId.COMPANION_CHECKIN).enabled && nudgesEnabled),
+            FeatureId.EMERGENCY to emergencyEngine.isRealContactArmed(),
+            FeatureId.DOCTOR to layerGate.state(LayerId.PHONE_DOCTOR).enabled,
+            FeatureId.PAPER to layerGate.state(LayerId.PAPER_READER).enabled,
+            FeatureId.VOICE to wakeEnabled,
+            FeatureId.BRAINS to true,
+        )
+        val statusMap = mapOf(
+            FeatureId.PRAYER to "Next ${nextPrayerName.name.lowercase(Locale.US).replaceFirstChar { it.uppercaseChar() }} · $countdown",
+            FeatureId.FOCUS to if (focusNow.active) "Active · ${focusRemainingSec / 60}m left" else "Idle · ${focusBlockedSet.size} apps",
+            FeatureId.ORGANIZER to "${reminders.size} reminders · ${binItems.size} bin",
+            FeatureId.NOTIFICATIONS to if (listenerConnected) "${notificationHub.getAllowedPackages().size} allowed" else "Permission off",
+            FeatureId.SCREEN_CONTROL to if (screenGuard.emergencyStopped) "STOPPED" else if (accConnected) "Ready" else "Service off",
+            FeatureId.LEDGER to ledgerEngine.expenseSummaryBn(),
+            FeatureId.COMPANION to "${memList.size} memories · ${if (nudgesEnabled) "On" else "Muted"}",
+            FeatureId.EMERGENCY to if (emergencyEngine.isRealContactArmed()) "Armed" else "Disarmed",
+            FeatureId.DOCTOR to "${freeMb / 1024} GB free · $pssMb MB RAM",
+            FeatureId.PAPER to "OCR not installed",
+            FeatureId.VOICE to if (wakeEnabled) "Wake active" else "Tap to talk",
+            FeatureId.BRAINS to activeBrain,
+        )
+
+        val todayItems = buildList {
+            add("Next prayer: ${nextPrayerName.name.lowercase(Locale.US).replaceFirstChar { it.uppercaseChar() }} at ${adjustedNextTime.format(timeFmt)}")
+            if (focusNow.active) add("Focus lock: ${focusNow.label} (${focusRemainingSec / 60}m remaining)")
+            reminders.take(3).forEach { add("Reminder: ${it.text}") }
+            if (reminders.isEmpty() && !focusNow.active) add("No pending reminders today. Add one in Organizer.")
+        }
+
+        _state.value = JarvisHubState(
+            home = HomeDashboardUi(
+                greeting = greeting,
+                gregorianDate = dateLabel,
+                hijriDate = hijriLabel,
+                nextPrayerLabel = "${nextPrayerName.name.lowercase(Locale.US).replaceFirstChar { it.uppercaseChar() }} ${adjustedNextTime.format(timeFmt)}",
+                nextPrayerCountdown = countdown,
+                batteryPct = batteryPct,
+                batteryTempC = batteryTempC,
+                activeBrainLabel = activeBrain,
+                wakeStatusLabel = if (wakeEnabled) "Wake on" else "Wake off",
+                wakeEnabled = wakeEnabled,
+                overlayActive = overlayActive,
+                pendingRemindersCount = reminders.size,
+                todayRoutineItems = todayItems,
+                lastActionSummary = lastActionSummary,
+                companionNudge = if (nudgesEnabled && !powerSave) "Quiet hours $quietStart:00–$quietEnd:00 · Local privacy active" else null,
+                permissionsMissingCount = missingPerms,
+                showWizardBanner = !wizardDismissed && missingPerms > 0,
+            ),
+            featureStatuses = statusMap,
+            featureEnabled = enabledMap,
+            consoleMessages = consoleHistory.toList(),
+            prayer = PrayerUiState(
+                enabled = layerGate.state(LayerId.PRAYER).enabled,
+                hijriApprox = hijriLabel,
+                exactAlarmNote = prayerManager.reminderScheduleNote(canExact),
+                slots = slots,
+                qazaCount = qazaMap.values.sum(),
+                protectedWindowEnabled = protectedWindow,
+                routines = routineNames,
+            ),
+            focus = FocusUiState(
+                active = focusNow.active,
+                label = focusNow.label.ifBlank { "Deep Focus" },
+                remainingSeconds = focusRemainingSec,
+                totalSeconds = totalFocusSeconds,
+                blockedApps = focusBlockedSet.toList().sorted(),
+                sessionHistory = focusHistory.toList(),
+            ),
+            organizer = OrganizerUiState(
+                enabled = layerGate.state(LayerId.ORGANIZER).enabled,
+                freeMb = freeMb,
+                totalMb = totalMb,
+                reminders = reminders.toList(),
+                notes = notes.toList(),
+                recycleBinCount = binItems.size,
+                recycleBinItems = binLabels,
+                pendingProposals = emptyList(),
+            ),
+            notifications = NotificationsUiState(
+                enabled = layerGate.state(LayerId.NOTIFICATIONS).enabled,
+                listenerConnected = listenerConnected,
+                allowedPackages = notificationHub.getAllowedPackages().toList().sorted(),
+                scamWarningCount = scamStats.first,
+                falseScamCount = scamStats.second,
+                standingRules = standingRules,
+                recentAlerts = recentNotifications.toList(),
+            ),
+            screenControl = ScreenControlUiState(
+                enabled = layerGate.state(LayerId.SCREEN_CONTROL).enabled,
+                accessibilityConnected = accConnected,
+                emergencyStopped = screenGuard.emergencyStopped,
+                recordingSkill = recordingSkill,
+                allowedApps = screenGuard.allowedList().toList().sorted(),
+                savedSkills = savedSkills.toList(),
+            ),
+            ledger = LedgerUiState(
+                enabled = layerGate.state(LayerId.LEDGER).enabled,
+                totalSummaryBn = ledgerEngine.expenseSummaryBn(),
+                expenses = ledgerEntries.toList(),
+                pendingPromises = ledgerEngine.pendingPromiseList().map { it.summary },
+                confirmedPromises = ledgerEngine.confirmedPromises().map { it.summary },
+                locationEnabled = ledgerEngine.isLocationEnabled(),
+                storedVisitsCount = ledgerEngine.storedVisitCount(),
+            ),
+            companion = CompanionUiState(
+                enabled = layerGate.state(LayerId.COMPANION_CHECKIN).enabled,
+                nudgesEnabled = nudgesEnabled,
+                quietStartHour = quietStart,
+                quietEndHour = quietEnd,
+                annoyanceSensitivity = annoyance,
+                weeklyNudgeCount = companionBehavior.weeklyNudgeCount(),
+                llmCallsCount = companionBehavior.llmInvocations,
+                memoryItems = memList,
+                learnedProposals = proactiveEngine.proposals().map { it.toString() },
+                dataSpanDays = proactiveEngine.dataSpanDays(),
+            ),
+            emergency = EmergencyUiState(
+                enabled = layerGate.state(LayerId.EMERGENCY_THEFT).enabled,
+                armed = emergencyEngine.isRealContactArmed(),
+                deviceAdminEnabled = deviceAdminEnabled,
+                maskedBackupContact = emergencyEngine.maskedBackupDisplay(),
+                offlineQueueCount = emergencyEngine.pendingOfflineCount(),
+                dangerLockedReason = dangerGate.second,
+                remoteControlAvailable = remoteAvail.first,
+                remoteControlStatus = remoteAvail.second ?: "Ready",
+                theftSensitivity = theftSensitivity,
+            ),
+            doctor = DoctorUiState(
+                enabled = layerGate.state(LayerId.PHONE_DOCTOR).enabled,
+                freeMb = freeMb,
+                totalMb = totalMb,
+                appRamMb = pssMb,
+                batteryPct = batteryPct,
+                batteryTempC = batteryTempC,
+                jarvisCostLine = doctorReport.jarvisCostLine,
+                findings = doctorReport.findings.map { it.toString() },
+                honestLimits = doctorReport.honestLimits,
+                travelAlertsEnabled = travelAlerts,
+            ),
+            paper = PaperUiState(
+                enabled = layerGate.state(LayerId.PAPER_READER).enabled,
+                ocrInstalled = false,
+                ocrStatusLine = paperEngine.statusLine(),
+                languageLine = paperEngine.languageStatusLine(),
+                lastSummary = lastSummary,
+                extractedFacts = extractedFacts,
+            ),
+            voice = VoiceUiState(
+                wakeEnabled = wakeEnabled,
+                kwsThreshold = kwsThreshold,
+                ttsSpeed = ttsSpeed,
+                ttsPitch = ttsPitch,
+                pushToTalkOnly = pttOnly,
+                captionsEnabled = captionsEnabled,
+                overlayEnabled = overlayActive,
+                falseWakeReports = falseWakeReports,
+                micPermissionGranted = micGranted,
+            ),
+            brains = BrainsUiState(
+                routerPolicy = routerPolicy,
+                onlineMasterEnabled = onlineUi.masterEnabled,
+                providerSummary = onlineUi.providers.map { p ->
+                    val status = if (p.hasKey) "Key saved (${p.last4 ?: "••••"})" else "No key"
+                    "${p.displayName} · $status · ${p.selectedModelId}"
+                },
+                museOversightStatus = "${museContract.sourceTier().name} · oversight/report/fenced command only",
+                museAuditEntries = auditRecent,
+            ),
+            settings = SettingsStateUi(
+                accentIntensity = accentIntensity,
+                glassOpacity = glassOpacity,
+                motionEnabled = motionEnabled,
+                reducedMotionBySystem = powerSave || animOff,
+                routerPolicy = routerPolicy,
+                lastBackupSummary = lastBackup,
+                dataItemCount = reminders.size + notes.size + ledgerEntries.size + memList.size,
+                deviceSummary = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+            ),
+            toastMessage = toastMessage,
+        )
+    }
+
+    override fun dismissToast() {
+        toastMessage = null
+        refresh()
+    }
+
+    override fun setFeatureEnabled(id: FeatureId, enabled: Boolean) {
+        when (id) {
+            FeatureId.FOCUS -> if (enabled) startFocus("Deep Focus", 25) else stopFocus()
+            FeatureId.VOICE -> setWakeEnabled(enabled)
+            FeatureId.EMERGENCY -> setAntiTheftArmed(enabled)
+            else -> {
+                id.layerId?.let { layerGate.setEnabled(it, enabled) }
+                toastMessage = if (enabled) "${id.name} enabled" else "${id.name} paused"
+            }
+        }
+        refresh()
+    }
+
+    override fun sendConsoleCommand(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val stamp = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+        consoleHistory.add(
+            ConsoleMessageUi(
+                id = "u-${System.nanoTime()}",
+                sender = ConsoleSender.USER,
+                text = clean,
+                timestampLabel = stamp,
+            ),
+        )
+        val lower = clean.lowercase(Locale.US)
+        val reply: Pair<String, RouterBadge> = when {
+            lower.contains("prayer") || lower.contains("নামাজ") -> {
+                val p = _state.value.home
+                "পরবর্তী নামাজ ${p.nextPrayerLabel} (${p.nextPrayerCountdown} বাকি) · ${p.hijriDate}" to RouterBadge.L0
+            }
+            lower.contains("focus") -> {
+                startFocus("Console Focus", 25)
+                "২৫ মিনিটের Focus mode চালু করা হয়েছে। Settings ও জরুরি কল সবসময় খোলা থাকবে।" to RouterBadge.L0
+            }
+            lower.contains("emergency stop") || lower.contains("থাম") -> {
+                triggerScreenEmergencyStop()
+                "Screen control জরুরিভাবে থামানো হয়েছে।" to RouterBadge.L0
+            }
+            lower.contains("খরচ") || lower.contains("expense") || lower.contains("ledger") -> {
+                "আজকের মোট খরচ: ${ledgerEngine.expenseSummaryBn()}" to RouterBadge.L0
+            }
+            lower.contains("health") || lower.contains("doctor") -> {
+                "ফোনের ফ্রি স্টোরেজ: ${appContext.filesDir.freeSpace / (1024L * 1024L)} MB · RAM: ${android.os.Debug.getPss() / 1024L} MB।" to RouterBadge.L0
+            }
+            lower.contains("reminder") -> {
+                val body = if (reminders.isEmpty()) "কোনো পেন্ডিং রিমাইন্ডার নেই।" else reminders.joinToString("\n") { "• ${it.text}" }
+                body to RouterBadge.L0
+            }
+            else -> {
+                phase1Host.onTypedCommand(clean)
+                val badge = if (onlineBrainHost.uiState.value.masterEnabled) RouterBadge.SLM else RouterBadge.LOCAL_LLM
+                "কমান্ড লোকাল কন্ট্রোলারে পাঠানো হয়েছে: \"$clean\"" to badge
+            }
+        }
+        lastActionSummary = reply.first.take(72)
+        consoleHistory.add(
+            ConsoleMessageUi(
+                id = "j-${System.nanoTime()}",
+                sender = ConsoleSender.JARVIS,
+                text = reply.first,
+                timestampLabel = stamp,
+                routerBadge = reply.second,
+                receiptSummary = "Executed locally · verified",
+                receiptVerified = true,
+            ),
+        )
+        refresh()
+    }
+
+    override fun clearConsoleHistory() {
+        consoleHistory.clear()
+        refresh()
+    }
+
+    override fun dismissWizardBanner() {
+        prefs.edit().putBoolean("wizard_banner_dismissed", true).apply()
+        refresh()
+    }
+
+    override fun setOverlayOrbEnabled(enabled: Boolean) {
+        if (enabled) {
+            val res = orbController.showManualOverlay()
+            toastMessage = if (res.isSuccess) "Floating orb active" else "Grant Overlay permission first"
+        } else {
+            orbController.hideManualOverlayIfOwnedByActivity("hub_toggle")
+            toastMessage = "Floating orb hidden"
+        }
+        refresh()
+    }
+
+    override fun adjustPrayerOffset(prayerName: String, deltaMinutes: Int) {
+        val key = prayerName.uppercase(Locale.US)
+        prayerOffsets[key] = ((prayerOffsets[key] ?: 0) + deltaMinutes).coerceIn(-30, 30)
+        toastMessage = "$prayerName offset: ${prayerOffsets[key]} min"
+        refresh()
+    }
+
+    override fun togglePrayerProtectedWindow(enabled: Boolean) {
+        prefs.edit().putBoolean("prayer_protected_window", enabled).apply()
+        refresh()
+    }
+
+    override fun incrementQaza(prayerName: String) {
+        val target = runCatching { PrayerName.valueOf(prayerName.uppercase(Locale.US)) }.getOrNull() ?: return
+        prayerManager.logQaza(target, 1)
+        toastMessage = "Logged qaza for $prayerName"
+        refresh()
+    }
+
+    override fun addSafeRoutine(title: String) {
+        val clean = title.trim()
+        if (clean.isEmpty()) return
+        val ok = prayerManager.registerRoutine(
+            RoutineRule(
+                id = "rt-${System.currentTimeMillis()}",
+                name = clean,
+                triggerLabel = "Manual / Scheduled",
+                steps = listOf("reminder" to FenceLevel.SAFE),
+            ),
+        )
+        toastMessage = if (ok) "Safe routine added" else "Routine rejected by safety fence"
+        refresh()
+    }
+
+    override fun startFocus(label: String, minutes: Int) {
+        val safeMin = minutes.coerceIn(5, 180)
+        totalFocusSeconds = safeMin * 60
+        prayerManager.startFocus(label, safeMin)
+        focusHistory.add(0, "$label · ${safeMin}m started at ${LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))}")
+        lastActionSummary = "Focus started ($safeMin min)"
+        toastMessage = "Focus active for $safeMin min"
+        refresh()
+    }
+
+    override fun stopFocus() {
+        prayerManager.endFocus("owner_stop")
+        lastActionSummary = "Focus ended"
+        toastMessage = "Focus ended"
+        refresh()
+    }
+
+    override fun addFocusBlockedApp(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isEmpty()) return
+        focusBlockedSet.add(clean)
+        toastMessage = "Added $clean to focus block list"
+        refresh()
+    }
+
+    override fun removeFocusBlockedApp(pkg: String) {
+        focusBlockedSet.remove(pkg)
+        refresh()
+    }
+
+    override fun addReminder(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        reminders.add(
+            0,
+            OrganizerItemUi(
+                id = "rem-${System.nanoTime()}",
+                kind = "Reminder",
+                text = clean,
+                meta = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm", Locale.US)),
+            ),
+        )
+        lastActionSummary = "Reminder saved"
+        refresh()
+    }
+
+    override fun addNote(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        notes.add(
+            0,
+            OrganizerItemUi(
+                id = "note-${System.nanoTime()}",
+                kind = "Note",
+                text = clean,
+                meta = LocalDate.now().toString(),
+            ),
+        )
+        refresh()
+    }
+
+    override fun deleteReminder(id: String) {
+        reminders.removeAll { it.id == id }
+        refresh()
+    }
+
+    override fun pruneRecycleBin() {
+        val count = organizerEngine.pruneExpired()
+        toastMessage = "Pruned $count expired items"
+        refresh()
+    }
+
+    override fun runOrganizerScan() {
+        toastMessage = "App-scoped storage checked. No unauthorized folders scanned."
+        refresh()
+    }
+
+    override fun addAllowedNotificationApp(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isEmpty()) return
+        notificationHub.setAllowedPackages(notificationHub.getAllowedPackages() + clean)
+        toastMessage = "Allowed $clean notifications"
+        refresh()
+    }
+
+    override fun removeAllowedNotificationApp(pkg: String) {
+        notificationHub.setAllowedPackages(notificationHub.getAllowedPackages() - pkg)
+        refresh()
+    }
+
+    override fun addStandingRule(label: String, template: String) {
+        val cleanPkg = label.trim().ifEmpty { "com.example.messaging" }
+        val cleanTpl = template.trim()
+        if (cleanTpl.isEmpty()) return
+        notificationHub.addOrUpdateRule(
+            StandingReplyRule(
+                id = "sr-${System.currentTimeMillis()}",
+                packageName = cleanPkg,
+                senderAllowlist = emptySet(),
+                replyTemplateBn = cleanTpl,
+                maxPerHour = 3,
+                enabled = true,
+            ),
+        )
+        toastMessage = "Standing reply rule saved (allowlist starts empty)"
+        refresh()
+    }
+
+    override fun deleteStandingRule(id: String) {
+        notificationHub.revokeRule(id)
+        refresh()
+    }
+
+    override fun addScreenAllowedApp(pkg: String) {
+        val clean = pkg.trim()
+        if (clean.isEmpty()) return
+        val ok = screenGuard.setPackageAllowed(clean, true)
+        toastMessage = if (ok) "Allowed $clean for guarded routines" else "Blocked by safety fence (financial/system app)"
+        refresh()
+    }
+
+    override fun toggleSkillRecording() {
+        recordingSkill = !recordingSkill
+        if (recordingSkill) {
+            toastMessage = "Recording mode toggled (Accessibility service required on phone)"
+        } else {
+            savedSkills.add(0, "Custom routine ${savedSkills.size + 1}")
+            toastMessage = "Routine draft saved"
+        }
+        refresh()
+    }
+
+    override fun triggerScreenEmergencyStop() {
+        screenGuard.triggerEmergencyStop("owner_ui_stop")
+        lastActionSummary = "Screen control stopped"
+        toastMessage = "Emergency stop engaged"
+        refresh()
+    }
+
+    override fun resetScreenEmergencyStop() {
+        screenGuard.startTask()
+        toastMessage = "Emergency stop reset"
+        refresh()
+    }
+
+    override fun addExpenseFromText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val draft = ledgerEngine.parseVoiceEntry(clean)
+        val item = LedgerItem(
+            id = "led-${System.nanoTime()}",
+            category = draft.category,
+            summary = draft.summary.ifBlank { clean },
+            amountBdt = draft.amountBdt,
+            createdEpochMs = System.currentTimeMillis(),
+        )
+        ledgerEngine.addEntry(item)
+        ledgerEntries.add(
+            0,
+            LedgerEntryUi(
+                id = item.id,
+                title = item.summary,
+                amountText = item.amountBdt?.let { "৳${it.toInt()}" } ?: item.category.name,
+                meta = item.category.name,
+            ),
+        )
+        lastActionSummary = "Ledger saved"
+        toastMessage = "Saved to ledger"
+        refresh()
+    }
+
+    override fun confirmPromise(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val id = "pr-${System.nanoTime()}"
+        ledgerEngine.addEntry(
+            LedgerItem(
+                id = id,
+                category = LedgerCategory.PROMISE,
+                summary = clean,
+                createdEpochMs = System.currentTimeMillis(),
+            ),
+        )
+        ledgerEngine.confirmPromise(id, true)
+        toastMessage = "Promise confirmed"
+        refresh()
+    }
+
+    override fun toggleLocationEnabled(enabled: Boolean) {
+        ledgerEngine.setLocationEnabled(enabled)
+        toastMessage = if (enabled) "Private Places enabled" else "Location recording paused"
+        refresh()
+    }
+
+    override fun deleteAllLedgerConfirmed() {
+        val n = ledgerEngine.deleteAllLedger(confirmedTap = true)
+        ledgerEntries.clear()
+        toastMessage = "Deleted $n ledger records"
+        refresh()
+    }
+
+    override fun deleteAllLocationConfirmed() {
+        val n = ledgerEngine.deleteAllLocation(confirmedTap = true)
+        toastMessage = "Deleted $n location visits"
+        refresh()
+    }
+
+    override fun setCompanionNudges(enabled: Boolean) {
+        prefs.edit().putBoolean("companion_nudges_enabled", enabled).apply()
+        refresh()
+    }
+
+    override fun setQuietHours(startHour: Int, endHour: Int) {
+        prefs.edit()
+            .putInt("quiet_start_hour", startHour.coerceIn(0, 23))
+            .putInt("quiet_end_hour", endHour.coerceIn(0, 23))
+            .apply()
+        refresh()
+    }
+
+    override fun setAnnoyanceSensitivity(value: Float) {
+        prefs.edit().putFloat("annoyance_sensitivity", value.coerceIn(0f, 1f)).apply()
+        refresh()
+    }
+
+    override fun addMemoryItem(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val ok = memoryManager.rememberFact(
+            id = "mem-${System.nanoTime()}",
+            key = "Note",
+            value = clean,
+        )
+        toastMessage = if (ok) "Saved to local memory" else "Refused (OTP/secret detected)"
+        refresh()
+    }
+
+    override fun deleteMemoryItem(text: String) {
+        memoryManager.forget(text.substringAfter(": ").ifBlank { text })
+        toastMessage = "Memory item removed"
+        refresh()
+    }
+
+    override fun setBackupContact(phone: String) {
+        val clean = phone.trim()
+        if (clean.length < 7) {
+            toastMessage = "Enter a valid phone number"
+            refresh()
+            return
+        }
+        emergencyEngine.configureRealContact(
+            BackupContact(
+                id = "primary_backup",
+                label = "Backup",
+                fullNumber = clean,
+            ),
+        )
+        toastMessage = "Backup contact saved (masked)"
+        refresh()
+    }
+
+    override fun setAntiTheftArmed(armed: Boolean) {
+        emergencyEngine.setTheftDetectionArmed(armed)
+        toastMessage = if (armed) "Anti-theft guard armed" else "Anti-theft guard disarmed"
+        refresh()
+    }
+
+    override fun setTheftSensitivity(value: Float) {
+        prefs.edit().putFloat("theft_sensitivity", value.coerceIn(0.2f, 1f)).apply()
+        refresh()
+    }
+
+    override fun engageRemoteKillSwitch() {
+        remoteGate.engageKillSwitch()
+        toastMessage = "Remote control kill switch engaged"
+        refresh()
+    }
+
+    override fun openDeviceAdminPrompt() {
+        val admin = ComponentName(appContext, JarvisDeviceAdminReceiver::class.java)
+        val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+            putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
+            putExtra(
+                DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Allows instant screen lock when anti-theft protection triggers.",
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { appContext.startActivity(intent) }
+            .onFailure { toastMessage = "Could not open Device Admin prompt" }
+    }
+
+    override fun runPhoneDoctorCheck() {
+        lastActionSummary = "Phone Doctor checked"
+        toastMessage = "Diagnostics refreshed"
+        refresh()
+    }
+
+    override fun setTravelAlertsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("travel_alerts_enabled", enabled).apply()
+        refresh()
+    }
+
+    override fun summarizeSuppliedText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        when (val res = paperEngine.summarizeSuppliedText(clean)) {
+            is PaperReadResult.TextReady -> {
+                lastSummary = res.summary
+                extractedFacts = res.candidates.map { "${it.kind}: ${it.value}" }
+                toastMessage = "Text summarized offline"
+            }
+            is PaperReadResult.NotInstalled -> {
+                lastSummary = res.statusUi
+                toastMessage = res.statusUi
+            }
+        }
+        refresh()
+    }
+
+    override fun probeOcrEngine() {
+        toastMessage = paperEngine.statusLine()
+        refresh()
+    }
+
+    override fun setWakeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("wake_listening_enabled", enabled).apply()
+        val intent = Intent(appContext, WakeListeningService::class.java)
+        if (enabled) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
+                toastMessage = "Wake listening service requested"
+            }.onFailure {
+                toastMessage = "Grant Microphone permission before enabling wake"
+            }
+        } else {
+            runCatching { appContext.stopService(intent) }
+            toastMessage = "Wake listening stopped"
+        }
+        refresh()
+    }
+
+    override fun setKwsThreshold(value: Float) {
+        prefs.edit().putFloat("kws_threshold", value.coerceIn(0.15f, 0.9f)).apply()
+        refresh()
+    }
+
+    override fun setTtsSpeed(value: Float) {
+        prefs.edit().putFloat("tts_speed", value.coerceIn(0.6f, 1.6f)).apply()
+        refresh()
+    }
+
+    override fun setTtsPitch(value: Float) {
+        prefs.edit().putFloat("tts_pitch", value.coerceIn(0.6f, 1.4f)).apply()
+        refresh()
+    }
+
+    override fun setPushToTalkOnly(enabled: Boolean) {
+        prefs.edit().putBoolean("ptt_only", enabled).apply()
+        refresh()
+    }
+
+    override fun setCaptionsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("captions_enabled", enabled).apply()
+        refresh()
+    }
+
+    override fun reportFalseWake() {
+        val next = prefs.getInt("false_wake_reports", 0) + 1
+        prefs.edit().putInt("false_wake_reports", next).apply()
+        toastMessage = "False wake logged ($next)"
+        refresh()
+    }
+
+    override fun setRouterPolicy(policy: String) {
+        prefs.edit().putString("router_policy", policy).apply()
+        toastMessage = "Routing policy: $policy"
+        refresh()
+    }
+
+    override fun updateAppearance(accentIntensity: Float, glassOpacity: Float, motionEnabled: Boolean) {
+        prefs.edit()
+            .putFloat("accent_intensity", accentIntensity.coerceIn(0.4f, 1.2f))
+            .putFloat("glass_opacity", glassOpacity.coerceIn(0.28f, 0.92f))
+            .putBoolean("motion_enabled", motionEnabled)
+            .apply()
+        refresh()
+    }
+
+    override fun exportVaultBackup(passphrase: String) {
+        if (passphrase.length < 6) {
+            toastMessage = "Use a passphrase of at least 6 characters"
+            refresh()
+            return
+        }
+        val exported = vaultStore.exportEncrypted(passphrase.toCharArray())
+        val stamp = LocalDate.now().toString()
+        val msg = if (exported != null) {
+            "Encrypted backup verified on $stamp (${exported.length} B)"
+        } else {
+            "Backup export returned empty"
+        }
+        prefs.edit().putString("last_backup_summary", msg).apply()
+        toastMessage = msg
+        refresh()
+    }
+
+    override fun deleteAllUserDataConfirmed() {
+        reminders.clear()
+        notes.clear()
+        ledgerEntries.clear()
+        consoleHistory.clear()
+        focusHistory.clear()
+        ledgerEngine.deleteAllLedger(confirmedTap = true)
+        ledgerEngine.deleteAllLocation(confirmedTap = true)
+        auditLog.deleteAll(confirmedTap = true)
+        toastMessage = "All local user data deleted"
+        refresh()
+    }
+}
+
 

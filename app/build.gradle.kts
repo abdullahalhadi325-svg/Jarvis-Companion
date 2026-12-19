@@ -280,3 +280,25 @@ tasks.matching { it.name in setOf("assembleRelease", "bundleRelease") }.configur
     }
   }
 }
+
+// Fonts are binary and cannot ride the snapshot push; fetch the OFL variable
+// fonts from google/fonts at build time if absent (CI). Local copies win.
+val fetchJarvisFonts by tasks.registering {
+    doLast {
+        val fontDir = layout.projectDirectory.dir("src/main/res/font").asFile
+        fontDir.mkdirs()
+        val fonts = mapOf(
+            "outfit.ttf" to "https://github.com/google/fonts/raw/main/ofl/outfit/Outfit%5Bwght%5D.ttf",
+            "plus_jakarta_sans.ttf" to "https://github.com/google/fonts/raw/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf"
+        )
+        fonts.forEach { (name, url) ->
+            val out = File(fontDir, name)
+            if (!out.exists() || out.length() == 0L) {
+                val proc = ProcessBuilder("curl", "-fL", "-o", out.absolutePath, url)
+                    .inheritIO().start()
+                check(proc.waitFor() == 0 && out.length() > 0) { "font download failed: $name" }
+            }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(fetchJarvisFonts) }

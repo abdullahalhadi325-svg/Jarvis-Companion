@@ -45,12 +45,30 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hadi.jarvis.companion.core.AuditKind
 import com.hadi.jarvis.companion.core.LayerId
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.shape.RoundedCornerShape
+import com.hadi.jarvis.companion.ui.theme.GlassBadge
+import com.hadi.jarvis.companion.ui.theme.GlassCard
+import com.hadi.jarvis.companion.ui.theme.GlassIconBadge
+import com.hadi.jarvis.companion.ui.theme.GlassPillButton
+import com.hadi.jarvis.companion.ui.theme.GlassSectionHeader
+import com.hadi.jarvis.companion.ui.theme.GlassStatusChip
+import com.hadi.jarvis.companion.ui.theme.JarvisColors
+import com.hadi.jarvis.companion.ui.theme.JarvisRadius
 import com.hadi.jarvis.companion.ui.theme.JarvisSpacing
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsHubScreen(
     onNavigateBack: () -> Unit,
@@ -60,73 +78,317 @@ fun SettingsHubScreen(
     onOpenActivityLog: () -> Unit,
     onOpenLayerConsole: () -> Unit,
     modifier: Modifier = Modifier,
+    settingsState: SettingsStateUi = SettingsStateUi(),
+    onUpdateAppearance: (Float, Float, Boolean) -> Unit = { _, _, _ -> },
+    onSetRouterPolicy: (String) -> Unit = {},
+    onExportBackup: (String) -> Unit = {},
+    onDeleteAllData: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
+    onOpenVoice: () -> Unit = {},
+    onOpenBrains: () -> Unit = {},
+    showBackButton: Boolean = true,
 ) {
-    val entries = listOf(
-        Triple("Online Brain & API Keys", "Gemini, OpenRouter, Groq keys, model chips, and tool fences", "settings_online_brain_button") to onOpenOnlineBrain,
-        Triple("Assistant Layers", "Enable or disable prayer, organizer, notify, screen, ledger, health, doctor, and safety layers", "settings_layers_button") to onOpenLayers,
-        Triple("Layer Console", "Inspect live status and run local actions for all Mega Packet 3 layers", "settings_layer_console_button") to onOpenLayerConsole,
-        Triple("Permission Wizard", "Real system permission state, Huawei EMUI launch, and Android 13+ restricted settings guides", "settings_wizard_button") to onOpenPermissionWizard,
-        Triple("Activity Log", "Codes-and-counts audit trail of layer changes, tool actions, replies, and safety events", "settings_activity_log_button") to onOpenActivityLog,
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var passphrase by remember { mutableStateOf("") }
+    var showWipeDialog by remember { mutableStateOf(false) }
+
+    val shortcuts = listOf(
+        Triple("Voice & Wake", "Sensitivity, Bangla STT/TTS, PTT & floating orb", "settings_voice_button") to (JarvisIcons.Voice to onOpenVoice),
+        Triple("Brains & Policy", "Local-first routing, online keys & Muse oversight", "settings_brains_button") to (JarvisIcons.Brain to onOpenBrains),
+        Triple("Online Brain & API Keys", "Gemini, OpenRouter, Groq keys & tool fences", "settings_online_brain_button") to (JarvisIcons.Key to onOpenOnlineBrain),
+        Triple("Permissions Center", "Real permission state, Huawei EMUI launch & guides", "settings_wizard_button") to (JarvisIcons.Shield to onOpenPermissionWizard),
+        Triple("Assistant Layers", "Enable or disable individual assistant engines", "settings_layers_button") to (JarvisIcons.Features to onOpenLayers),
+        Triple("Layer Console", "Direct raw console for Mega Packet 3 engines", "settings_layer_console_button") to (JarvisIcons.Console to onOpenLayerConsole),
+        Triple("Activity Log", "Codes-and-counts audit trail", "settings_activity_log_button") to (JarvisIcons.Ledger to onOpenActivityLog),
+        Triple("Diagnostics", "Speech, orb, wake, Phase 1 & offline brain benchmarks", "settings_diagnostics_button") to (JarvisIcons.Diagnostics to onOpenDiagnostics),
     )
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        topBar = {
-            TopAppBar(
-                title = { Text("Settings", style = MaterialTheme.typography.titleLarge) },
-                navigationIcon = {
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(horizontal = JarvisSpacing.md),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 680.dp)
+                .weight(1f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = JarvisSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+            ) {
+                if (showBackButton) {
                     IconButton(
                         onClick = onNavigateBack,
                         modifier = Modifier.testTag("settings_back_button"),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = JarvisColors.TextPrimary,
+                        )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
-            )
-        },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = JarvisSpacing.md)
-                .widthIn(max = 600.dp),
-            contentPadding = PaddingValues(vertical = JarvisSpacing.sm),
-            verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
-        ) {
-            items(entries) { (meta, action) ->
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 64.dp)
-                        .clickable(onClick = action)
-                        .testTag(meta.third),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(JarvisSpacing.md),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xxs)) {
-                            Text(meta.first, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
-                            Text(meta.second, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Settings",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = "Appearance, privacy, backups, permissions & honest limits",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .navigationBarsPadding(),
+                contentPadding = PaddingValues(bottom = if (showBackButton) 32.dp else 110.dp),
+                verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+            ) {
+                // Appearance & Motion
+                item { GlassSectionHeader(title = "Appearance & Liquid Glass") }
+                item {
+                    GlassCard(accentBorder = true) {
+                        Text(
+                            text = "Gold accent intensity (${(settingsState.accentIntensity * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = JarvisColors.TextSecondary,
+                        )
+                        Slider(
+                            value = settingsState.accentIntensity,
+                            onValueChange = {
+                                onUpdateAppearance(it, settingsState.glassOpacity, settingsState.motionEnabled)
+                            },
+                            valueRange = 0.4f..1.2f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = JarvisColors.AccentGold,
+                                activeTrackColor = JarvisColors.AccentGold,
+                            ),
+                        )
+                        Text(
+                            text = "Glass opacity (${(settingsState.glassOpacity * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = JarvisColors.TextSecondary,
+                        )
+                        Slider(
+                            value = settingsState.glassOpacity,
+                            onValueChange = {
+                                onUpdateAppearance(settingsState.accentIntensity, it, settingsState.motionEnabled)
+                            },
+                            valueRange = 0.28f..0.92f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = JarvisColors.AccentGold,
+                                activeTrackColor = JarvisColors.AccentGold,
+                            ),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Animations & press motion", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                                if (settingsState.reducedMotionBySystem) {
+                                    Text("Paused automatically by battery saver / system setting", style = MaterialTheme.typography.labelSmall, color = JarvisColors.StatusWarning)
+                                }
+                            }
+                            Switch(
+                                checked = settingsState.motionEnabled,
+                                onCheckedChange = {
+                                    onUpdateAppearance(settingsState.accentIntensity, settingsState.glassOpacity, it)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = JarvisColors.OnAccent,
+                                    checkedTrackColor = JarvisColors.AccentGold,
+                                ),
+                            )
                         }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+
+                // Routing Policy
+                item { GlassSectionHeader(title = "Routing & Battery") }
+                item {
+                    GlassCard {
+                        Text("Default brain routing", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                        Row(horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs)) {
+                            listOf("Privacy-first", "Speed", "Battery").forEach { pol ->
+                                GlassStatusChip(
+                                    label = pol,
+                                    accent = settingsState.routerPolicy == pol,
+                                    onClick = { onSetRouterPolicy(pol) },
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Sensitive text (passwords, OTPs, banking) never leaves your phone to free online APIs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = JarvisColors.AccentGoldSoft,
+                        )
+                    }
+                }
+
+                // All Doors (<= 2 taps)
+                item { GlassSectionHeader(title = "System & Controls") }
+                items(shortcuts) { (meta, iconAction) ->
+                    GlassCard(
+                        onClick = iconAction.second,
+                        contentPadding = PaddingValues(14.dp),
+                        modifier = Modifier.testTag(meta.third),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            GlassIconBadge(icon = iconAction.first, size = 38.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(meta.first, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                                Text(meta.second, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                // Backup & Privacy
+                item { GlassSectionHeader(title = "Encrypted Backup & Privacy") }
+                item {
+                    GlassCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Local user records", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                                Text(settingsState.lastBackupSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            GlassBadge(text = "${settingsState.dataItemCount} items")
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.xs)) {
+                            GlassPillButton(
+                                label = "Export Vault",
+                                icon = JarvisIcons.Lock,
+                                accent = true,
+                                onClick = { showBackupDialog = true },
+                                modifier = Modifier.weight(1f).testTag("settings_export_backup_button"),
+                            )
+                            GlassPillButton(
+                                label = "Wipe Data",
+                                icon = JarvisIcons.Trash,
+                                danger = true,
+                                onClick = { showWipeDialog = true },
+                                modifier = Modifier.weight(1f).testTag("settings_wipe_data_button"),
+                            )
+                        }
+                    }
+                }
+
+                // About & Honest Limits
+                item { GlassSectionHeader(title = "About & Honest Limits") }
+                item {
+                    GlassCard {
+                        Text("Jarvis Companion · Local-first", style = MaterialTheme.typography.titleSmall, color = JarvisColors.AccentGoldSoft)
+                        if (settingsState.deviceSummary.isNotBlank()) {
+                            Text(settingsState.deviceSummary, style = MaterialTheme.typography.labelSmall, color = JarvisColors.TextMuted)
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        settingsState.honestLimits.forEach { limit ->
+                            Text("• $limit", style = MaterialTheme.typography.bodySmall, color = JarvisColors.TextSecondary)
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupDialog = false },
+            containerColor = JarvisColors.SurfaceElevated,
+            title = { Text("Encrypted Vault Export", color = JarvisColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Enter a passphrase (min 6 chars) to verify PBKDF2 + AES-GCM encrypted export via VaultStore.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = JarvisColors.TextSecondary,
+                    )
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        label = { Text("Passphrase", color = JarvisColors.TextSecondary) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(JarvisRadius.md),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = JarvisColors.AccentGold,
+                            unfocusedBorderColor = JarvisColors.GlassBorder,
+                            focusedTextColor = JarvisColors.TextPrimary,
+                            unfocusedTextColor = JarvisColors.TextPrimary,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onExportBackup(passphrase)
+                    passphrase = ""
+                    showBackupDialog = false
+                }) {
+                    Text("Export", color = JarvisColors.AccentGold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBackupDialog = false }) {
+                    Text("Cancel", color = JarvisColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showWipeDialog) {
+        AlertDialog(
+            onDismissRequest = { showWipeDialog = false },
+            containerColor = JarvisColors.SurfaceElevated,
+            title = { Text("Delete all local data?", color = JarvisColors.TextPrimary) },
+            text = {
+                Text(
+                    "RED action: permanently removes reminders, notes, ledger entries, location visits, console history, and audit logs from this phone.",
+                    color = JarvisColors.TextSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteAllData()
+                    showWipeDialog = false
+                }) {
+                    Text("Delete All", color = JarvisColors.Error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWipeDialog = false }) {
+                    Text("Cancel", color = JarvisColors.TextSecondary)
+                }
+            },
+        )
     }
 }
 

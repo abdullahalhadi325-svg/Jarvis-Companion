@@ -5,6 +5,7 @@ plugins {
 android {
     namespace = "com.arm.aichat"
     compileSdk = 34
+    ndkVersion = "30.0.16248370"
 
 
     defaultConfig {
@@ -40,6 +41,7 @@ android {
     externalNativeBuild {
         cmake {
             path("src/main/cpp/CMakeLists.txt")
+            version = "4.1.2"
         }
     }
     compileOptions {
@@ -86,41 +88,6 @@ val fetchLlamaVendor by tasks.registering {
             ).inheritIO().start()
             check(tar.waitFor() == 0) { "llama.cpp vendor extract failed" }
             check(vendorRoot.resolve("CMakeLists.txt").exists()) { "vendor tree incomplete" }
-        }
-        // Diagnostic: manual cmake configure, surface tail as annotations.
-        try {
-            val sdk = File(System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: "")
-            val ndk = File(sdk, "ndk").listFiles()?.sortedBy { it.name }?.lastOrNull()
-            println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::SDK=$sdk NDK=$ndk")
-            val cmakeBin = File(sdk, "cmake").listFiles()?.sortedBy { it.name }?.lastOrNull()
-                ?.resolve("bin/cmake")?.absolutePath ?: "cmake"
-            println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CMAKE=$cmakeBin")
-            if (ndk != null) {
-                val outDir = File(System.getProperty("java.io.tmpdir"), "llama-cmake-diag")
-                outDir.deleteRecursively()
-                val cmd = listOf(
-                    cmakeBin, "-S", File(llamaVendorRootPath, "examples/llama.android/lib/src/main/cpp").absolutePath,
-                    "-B", outDir.absolutePath,
-                    "-DCMAKE_TOOLCHAIN_FILE=" + File(ndk, "build/cmake/android.toolchain.cmake").absolutePath,
-                    "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-29",
-                    "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
-                    "-DLLAMA_BUILD_APP=OFF", "-DLLAMA_BUILD_COMMON=ON", "-DLLAMA_OPENSSL=OFF",
-                    "-DGGML_NATIVE=OFF", "-DGGML_BACKEND_DL=ON",
-                    "-DGGML_CPU_ALL_VARIANTS=ON", "-DGGML_LLAMAFILE=OFF",
-                )
-                val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-                val output = proc.inputStream.bufferedReader().readText()
-                val rc = proc.waitFor()
-                println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CMAKE_DIAG_RC=$rc")
-                output.lines().takeLast(25).forEach { line ->
-                    if (line.isNotBlank()) println(
-                        "::error file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::" +
-                            line.replace("%", "%25").take(800)
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            println("::error file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::DIAG_EX " + e.message)
         }
     }
 }
