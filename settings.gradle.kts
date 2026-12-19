@@ -52,3 +52,27 @@ gradle.buildFinished {
         }
     }
 }
+
+// Capture Kotlin compiler error lines (with file:line) as annotations.
+gradle.projectsEvaluated {
+    rootProject.subprojects.forEach { project ->
+        project.tasks.matching { it.name.contains("compile") && it.name.contains("Kotlin") }
+            .configureEach {
+                val task = this
+                task.doFirst {
+                    task.logging.addStandardOutputListener { message ->
+                        val text = message.toString()
+                        if (text.contains("e: ") || text.contains("error:")) {
+                            println("::error::KOTLIN " + text.replace("\n", " | ").take(900))
+                        }
+                    }
+                    task.logging.addStandardErrorListener { message ->
+                        val text = message.toString()
+                        if (text.contains("e: ") || text.contains("error:")) {
+                            println("::error::KOTLIN " + text.replace("\n", " | ").take(900))
+                        }
+                    }
+                }
+            }
+    }
+}
