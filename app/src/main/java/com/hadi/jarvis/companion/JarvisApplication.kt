@@ -3315,7 +3315,7 @@ private class AppVoiceLoopCoordinator(
                 is JarvisEvent.ClarificationRequested -> speak(event.textBn, turnId)
                 is JarvisEvent.ToolFinished -> {
                     val text = event.receipt.proofBn?.ifBlank { null }
-                        ?: event.receipt.failureReasonBn ?: 
+                        ?: event.receipt.failureReasonBn ?: ""
                     if (text.isNotBlank()) speak(text, turnId)
                 }
                 JarvisEvent.StopTriggered -> stopAll()
@@ -4160,52 +4160,6 @@ private class AppOfflineBrainDiagnosticHost(
         scope.launch { onlineDriver.metrics.collect { refresh() } }
     }
 
-    private fun persistStandingRules() {
-        val encoded = notificationHub.listRules().joinToString("\n") { r ->
-            listOf(r.id, r.packageName, r.senderAllowlist.joinToString(","), r.replyTemplateBn)
-                .joinToString("\t")
-        }
-        prefs.edit().putString("standing_rules_v1", encoded).apply()
-    }
-
-    private fun persistMemory() {
-        val encoded = memoryManager.listMemory().joinToString("\n") { item ->
-            listOf(item.id, item.key, item.value).joinToString("\t")
-        }
-        prefs.edit().putString("memory_items_v1", encoded).apply()
-    }
-
-    private fun persistQaza() {
-        val editor = prefs.edit()
-        prayerManager.qazaSnapshot().forEach { (name, count) ->
-            editor.putInt("qaza_${name.name}", count)
-        }
-        editor.apply()
-    }
-
-    private fun persistEmergency() {
-        prefs.edit()
-            .putString("emergency_backup_number", emergencyEngine.backupContactOrNull()?.fullNumber)
-            .putBoolean("emergency_test_passed", emergencyEngine.testPassedFlag())
-            .putBoolean("emergency_person_informed", emergencyEngine.personInformedFlag())
-            .putBoolean("emergency_armed", emergencyEngine.isRealContactArmed())
-            .apply()
-    }
-
-    private fun persistScreen() {
-        prefs.edit()
-            .putStringSet("screen_allowed_packages", screenGuard.allowedList())
-            .putBoolean("screen_emergency_stopped", screenGuard.emergencyStopped)
-            .apply()
-    }
-
-    private fun persistFocus() {
-        prefs.edit()
-            .putStringSet("focus_blocked_packages", focusBlockedSet.toSet())
-            .putString("focus_history_v1", focusHistory.take(20).joinToString("\n"))
-            .apply()
-    }
-
     override fun refresh() {
         val snap = runCatching { deviceProfiler.profile() }.getOrNull()
         val pssMb = llamaBridge.getPssBytes() / (1024L * 1024L)
@@ -4940,6 +4894,53 @@ private class AppJarvisHubHost(
 
     private val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
     private val db = com.hadi.jarvis.companion.vault.JarvisDatabase(appContext)
+
+    private fun persistStandingRules() {
+        val encoded = notificationHub.listRules().joinToString("\n") { r ->
+            listOf(r.id, r.packageName, r.senderAllowlist.joinToString(","), r.replyTemplateBn)
+                .joinToString("\t")
+        }
+        prefs.edit().putString("standing_rules_v1", encoded).apply()
+    }
+
+    private fun persistMemory() {
+        val encoded = memoryManager.listMemory().joinToString("\n") { item ->
+            listOf(item.id, item.key, item.value).joinToString("\t")
+        }
+        prefs.edit().putString("memory_items_v1", encoded).apply()
+    }
+
+    private fun persistQaza() {
+        val editor = prefs.edit()
+        prayerManager.qazaSnapshot().forEach { (name, count) ->
+            editor.putInt("qaza_${name.name}", count)
+        }
+        editor.apply()
+    }
+
+    private fun persistEmergency() {
+        prefs.edit()
+            .putString("emergency_backup_number", emergencyEngine.backupContactOrNull()?.fullNumber)
+            .putBoolean("emergency_test_passed", emergencyEngine.testPassedFlag())
+            .putBoolean("emergency_person_informed", emergencyEngine.personInformedFlag())
+            .putBoolean("emergency_armed", emergencyEngine.isRealContactArmed())
+            .apply()
+    }
+
+    private fun persistScreen() {
+        prefs.edit()
+            .putStringSet("screen_allowed_packages", screenGuard.allowedList())
+            .putBoolean("screen_emergency_stopped", screenGuard.emergencyStopped)
+            .apply()
+    }
+
+    private fun persistFocus() {
+        prefs.edit()
+            .putStringSet("focus_blocked_packages", focusBlockedSet.toSet())
+            .putString("focus_history_v1", focusHistory.take(20).joinToString("\n"))
+            .apply()
+    }
+
     private val museContract = MuseOversightContract()
     private val reminders = mutableListOf<OrganizerItemUi>()
     private val notes = mutableListOf<OrganizerItemUi>()
