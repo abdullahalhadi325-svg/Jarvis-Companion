@@ -27,9 +27,10 @@ class ModelManifestLoaderTest {
             entries.map { it.id },
         )
 
-        entries.take(5).forEach { entry ->
-            assertNull("Expected null sizeBytes for ${entry.id}", entry.sizeBytes)
-            assertNull("Expected null sha256 for ${entry.id}", entry.sha256)
+        entries.forEach { entry ->
+            org.junit.Assert.assertNotNull("Expected pinned sizeBytes for ${entry.id}", entry.sizeBytes)
+            org.junit.Assert.assertNotNull("Expected pinned sha256 for ${entry.id}", entry.sha256)
+            assertEquals(64, entry.sha256!!.length)
         }
 
         assertEquals("kws", entries[0].kind)

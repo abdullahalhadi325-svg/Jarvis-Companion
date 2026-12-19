@@ -51,6 +51,10 @@
         </activity>
 
         <service
+            android:name=".models.ModelDownloadService"
+            android:exported="false" />
+
+        <service
             android:name=".speech.WakeListeningService"
             android:exported="false"
             android:foregroundServiceType="microphone" />

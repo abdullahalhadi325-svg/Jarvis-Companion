@@ -126,6 +126,7 @@ import com.hadi.jarvis.companion.core.ProposalSource
 import com.hadi.jarvis.companion.core.SegmentTag
 import com.hadi.jarvis.companion.core.TaggedSegment
 import com.hadi.jarvis.companion.models.BrainModelManager
+import com.hadi.jarvis.companion.models.ModelDownloadService
 import com.hadi.jarvis.companion.models.BrainModelState
 import com.hadi.jarvis.companion.models.LlamaBridgeState
 import com.hadi.jarvis.companion.models.RealLlamaEngineBridge
@@ -330,6 +331,7 @@ class JarvisApplication :
         wakeListeningController = listeningCtrl
 
         speechCoordinator = AppSpeechSpikeCoordinator(
+            appContext = this,
             micArbiter = micArbiter,
             loadManifest = { ModelManifestLoader.loadFromAssets(this) },
             storageManager = storageManager,
@@ -832,6 +834,7 @@ private class ArbitratedAudioFrameSource(
 }
 
 private class AppSpeechSpikeCoordinator(
+    private val appContext: Context,
     private val micArbiter: AppMicArbiter,
     private val loadManifest: () -> List<ModelManifestEntry>,
     private val storageManager: ModelStorageManager,
@@ -937,6 +940,9 @@ private class AppSpeechSpikeCoordinator(
                     )
                 }
                 _state.update { it.copy(models = uiEntries, manifestError = null) }
+                // Interrupted downloads resume by themselves on app start.
+                uiEntries.filter { storageManager.partBytes(it.id) > 0L && !it.status.isReady() }
+                    .forEach { downloadModel(it.id) }
             }
             .onFailure { error ->
                 val message = "Manifest load failed: ${error.message ?: error::class.java.simpleName}"
@@ -951,15 +957,20 @@ private class AppSpeechSpikeCoordinator(
 
         transferJobs[id] = scope.launch {
             measurementLog.log("MODEL", "Starting download for ${entry.id}")
-            updateModelStatus(id, SpikeModelStatus.Downloading(0L, entry.sizeBytes))
-            val result = storageManager.downloadModel(
-                id = entry.id,
-                url = entry.url,
-                expectedSizeBytes = entry.sizeBytes,
-                expectedSha256 = entry.sha256,
-                onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
-            )
-            handleAcquisitionResult(entry, "download", result)
+            updateModelStatus(id, SpikeModelStatus.Downloading(storageManager.partBytes(id), entry.sizeBytes))
+            ModelDownloadService.acquire(appContext)
+            try {
+                val result = storageManager.downloadModel(
+                    id = entry.id,
+                    url = entry.url,
+                    expectedSizeBytes = entry.sizeBytes,
+                    expectedSha256 = entry.sha256,
+                    onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
+                )
+                handleAcquisitionResult(entry, "download", result)
+            } finally {
+                ModelDownloadService.release(appContext)
+            }
         }
     }
 
@@ -1043,6 +1054,7 @@ private class AppSpeechSpikeCoordinator(
             val result = storageManager.verifyModel(
                 id = entry.id,
                 expectedSha256 = entry.sha256,
+                forceRehash = true,
                 onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
             )
             handleAcquisitionResult(entry, "verify", result)
@@ -1058,6 +1070,7 @@ private class AppSpeechSpikeCoordinator(
             val result = storageManager.verifyModel(
                 id = entry.id,
                 expectedSha256 = entry.sha256,
+                forceRehash = true,
                 onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
             )
             handleAcquisitionResult(entry, "test", result)
@@ -3356,11 +3369,20 @@ private class AppBrainModelsHost(
         scope.launch {
             manager.modelStates.collect { refreshUi() }
         }
+        // Interrupted brain downloads resume by themselves on app start.
+        entries.filter { manager.partBytes(it.id) > 0L }
+            .forEach { downloadBrainModel(it.id) }
     }
 
     override fun downloadBrainModel(id: String) {
-        scope.launch(Dispatchers.IO) {
-            manager.downloadModel(id)
+        if (taskJobs[id]?.isActive == true) return
+        taskJobs[id] = scope.launch(Dispatchers.IO) {
+            ModelDownloadService.acquire(appContext)
+            try {
+                manager.downloadModel(id)
+            } finally {
+                ModelDownloadService.release(appContext)
+            }
         }
     }
 
@@ -3402,7 +3424,7 @@ private class AppBrainModelsHost(
     override fun verifyBrainModel(id: String) {
         if (taskJobs[id]?.isActive == true) return
         taskJobs[id] = scope.launch(Dispatchers.IO) {
-            val ok = manager.verifyModel(id) is BrainModelState.Ready
+            val ok = manager.verifyModel(id, forceRehash = true) is BrainModelState.Ready
             testNotes.value = testNotes.value + (id to (ok to
                 if (ok) "Verified: SHA-256 matches catalog." else "Verify failed — see reason above."))
             refreshUi()
@@ -3415,7 +3437,7 @@ private class AppBrainModelsHost(
         refreshUi()
         taskJobs[id] = scope.launch(Dispatchers.IO) {
             try {
-                val verified = manager.verifyModel(id) is BrainModelState.Ready
+                val verified = manager.verifyModel(id, forceRehash = true) is BrainModelState.Ready
                 if (!verified) {
                     testNotes.value = testNotes.value + (id to (false to "Test failed at verify step — see reason above."))
                     return@launch
@@ -3439,7 +3461,7 @@ private class AppBrainModelsHost(
             try {
                 val state = manager.modelStates.value[id]
                 val needsVerify = state is BrainModelState.Ready && !state.verified
-                if (needsVerify && manager.verifyModel(id) !is BrainModelState.Ready) {
+                if (needsVerify && manager.verifyModel(id, forceRehash = true) !is BrainModelState.Ready) {
                     testNotes.value = testNotes.value + (id to (false to "Use failed at verify step — see reason above."))
                     return@launch
                 }

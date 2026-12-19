@@ -185,28 +185,32 @@ class BrainModelManager(
 
         var connection: HttpURLConnection? = null
         try {
-            if (partFile.exists()) partFile.delete()
-
-            connection = openConnectionFollowingRedirects(entry.url)
+            // Resume: a kept .part from an interrupted download continues via Range.
+            val resumeFrom = if (partFile.isFile) partFile.length() else 0L
+            connection = openConnectionFollowingRedirects(entry.url, resumeFrom)
             val code = connection.responseCode
-            if (code !in 200..299) {
-                updateState(modelId, BrainModelState.Failed("HTTP $code ${connection.responseMessage.orEmpty()}".trim()))
+            if (code !in 200..299 && code != 416) {
+                updateState(modelId, BrainModelState.Failed("HTTP $code ${connection.responseMessage.orEmpty()} — progress kept, tap Download to resume".trim()))
                 return@withContext false
             }
-
-            val totalBytes = connection.contentLengthLong.takeIf { it > 0L } ?: entry.sizeBytes
-            val postSpaceErr = checkFreeSpace(totalBytes)
+            val append = code == 206 && resumeFrom > 0L
+            val startBytes = if (append || code == 416) resumeFrom else 0L
+            val totalBytes = parseContentRangeTotal(connection.getHeaderField("Content-Range"))
+                ?: connection.contentLengthLong.takeIf { it > 0L }?.plus(if (append) startBytes else 0L)
+                ?: entry.sizeBytes
+            val postSpaceErr = checkFreeSpace(totalBytes?.minus(startBytes)?.coerceAtLeast(0L))
             if (postSpaceErr != null) {
                 updateState(modelId, BrainModelState.Failed(postSpaceErr))
                 return@withContext false
             }
 
-            updateState(modelId, BrainModelState.Downloading(0L, totalBytes, 0f))
-            connection.inputStream.use { input ->
-                partFile.outputStream().use { output ->
+            if (code != 416) {
+                updateState(modelId, BrainModelState.Downloading(startBytes, totalBytes, null))
+                connection.inputStream.use { input ->
+                java.io.FileOutputStream(partFile, append).use { output ->
                     val buffer = ByteArray(16 * 1024)
-                    var bytesRead = 0L
-                    var lastEmitted = 0L
+                    var bytesRead = startBytes
+                    var lastEmitted = startBytes
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
@@ -219,6 +223,7 @@ class BrainModelManager(
                             onProgress?.invoke(bytesRead, totalBytes)
                         }
                     }
+                }
                 }
             }
 
@@ -244,12 +249,12 @@ class BrainModelManager(
             updateState(modelId, BrainModelState.Ready(targetFile, verified = entry.sha256 != null, isResident = false))
             true
         } catch (ce: CancellationException) {
-            partFile.delete()
-            updateState(modelId, BrainModelState.NotDownloaded)
+            // Keep the .part file so the next Download resumes instead of restarting.
+            updateState(modelId, BrainModelState.Failed("Paused — progress kept, tap Download to resume"))
             throw ce
         } catch (t: Throwable) {
-            partFile.delete()
-            updateState(modelId, BrainModelState.Failed(t.message ?: "Download failed"))
+            val keptMb = if (partFile.isFile) partFile.length() / (1024L * 1024L) else 0L
+            updateState(modelId, BrainModelState.Failed("${t.message ?: "Download failed"} — progress kept (${keptMb} MB), tap Download to resume"))
             false
         } finally {
             connection?.disconnect()
@@ -463,7 +468,18 @@ class BrainModelManager(
         return path.substringAfterLast('/').takeIf { it.isNotBlank() } ?: "model.gguf"
     }
 
-    private fun openConnectionFollowingRedirects(url: String): HttpURLConnection {
+    fun partBytes(modelId: String): Long {
+        val entry = catalogMap[modelId] ?: return 0L
+        val part = File(File(modelsDir, entry.id), "${fileNameFromUrl(entry.url)}.part")
+        return if (part.isFile) part.length() else 0L
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        val total = header?.substringAfterLast('/')?.trim() ?: return null
+        return total.toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    private fun openConnectionFollowingRedirects(url: String, resumeFrom: Long = 0L): HttpURLConnection {
         var current = url
         repeat(6) {
             val conn = (URI(current).toURL().openConnection() as HttpURLConnection).apply {
@@ -471,6 +487,7 @@ class BrainModelManager(
                 connectTimeout = 15_000
                 readTimeout = 60_000
                 setRequestProperty("User-Agent", "JarvisCompanion-Android")
+                if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
             }
             val code = conn.responseCode
             if (code in 301..308) {

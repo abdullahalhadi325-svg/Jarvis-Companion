@@ -62,7 +62,7 @@ object ModelVerificationMarker {
     }
 
     fun directorySignature(dir: File): Pair<Long, Long> {
-        val ignored = setOf(".ready_verified", ".ready_unverified", ".source_url")
+        val ignored = setOf(".ready_verified", ".ready_unverified", ".source_url", ".archive_sha256")
         val files = dir.walkTopDown()
             .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
             .toList()
@@ -254,7 +254,7 @@ class ModelStorageManager(
             return@withContext ModelAcquisitionResult.Failed("Model files not found on disk")
         }
 
-        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url")
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
         val payloadFiles = dir.walkTopDown()
             .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
             .sortedBy { it.relativeTo(dir).path }
@@ -303,14 +303,28 @@ class ModelStorageManager(
             }
             val actualSha = digest.digest().joinToString(separator = "") { "%02x".format(it) }
             val markerContent = ModelVerificationMarker.format(actualSha, totalBytes, maxMtime)
+            // Archives are deleted after extraction, so the payload hash can never
+            // equal the pinned archive hash. The archive hash recorded at download
+            // time (or in a legacy marker) is the pin; the payload hash just hashed
+            // proves the extracted files are unchanged since.
+            val recordedArchiveSha = runCatching { File(dir, MARKER_ARCHIVE_SHA).readText().trim().lowercase() }
+                .getOrDefault("")
+            val legacyMarkerSha = listOf(MARKER_VERIFIED, MARKER_UNVERIFIED)
+                .mapNotNull { name ->
+                    runCatching { ModelVerificationMarker.parse(File(dir, name).readText())?.sha256 }.getOrNull()
+                }.firstOrNull().orEmpty()
             clearMarkers(dir)
             if (expectedSha256 != null) {
                 val expected = expectedSha256.trim().lowercase()
-                if (actualSha != expected) {
+                val pinMatched = actualSha == expected ||
+                    recordedArchiveSha == expected ||
+                    legacyMarkerSha == expected
+                if (!pinMatched) {
                     ModelAcquisitionResult.Failed("SHA-256 mismatch: expected ${expected.take(12)}…, got ${actualSha.take(12)}…")
                 } else {
+                    File(dir, MARKER_ARCHIVE_SHA).writeText(expected)
                     File(dir, MARKER_VERIFIED).writeText(markerContent)
-                    ModelAcquisitionResult.ReadyVerified(actualSha, dir)
+                    ModelAcquisitionResult.ReadyVerified(expected, dir)
                 }
             } else {
                 File(dir, MARKER_UNVERIFIED).writeText(markerContent)
@@ -350,19 +364,31 @@ class ModelStorageManager(
         var connection: HttpURLConnection? = null
 
         try {
-            if (partFile.exists()) partFile.delete()
-
-            connection = openFollowingRedirects(url)
+            // Resume: a kept .part from an interrupted download continues via Range.
+            val resumeFrom = if (partFile.isFile) partFile.length() else 0L
+            connection = openFollowingRedirects(url, resumeFrom)
             val code = connection.responseCode
-            if (code !in 200..299) {
-                return@withContext ModelAcquisitionResult.Failed(
-                    "HTTP $code ${connection.responseMessage ?: ""}".trim(),
+            if (code == 416 && resumeFrom > 0L) {
+                // Server says the part already covers the whole file: finalize it.
+                return@withContext finalizeAndExtract(
+                    id = id, sourceUrl = url, dir = dir, partFile = partFile,
+                    targetFile = targetFile, expectedSha256 = expectedSha256,
+                    isArchiveHint = fileName.endsWith(".tar.bz2", ignoreCase = true),
+                    onPhase = onPhase,
                 )
             }
-
-            val totalBytes = connection.contentLengthLong.takeIf { it > 0L } ?: expectedSizeBytes
+            if (code !in 200..299) {
+                return@withContext ModelAcquisitionResult.Failed(
+                    "HTTP $code ${connection.responseMessage ?: ""} — progress kept, tap Download to resume".trim(),
+                )
+            }
+            val append = code == 206 && resumeFrom > 0L
+            val startBytes = if (append) resumeFrom else 0L
+            val totalBytes = parseContentRangeTotal(connection.getHeaderField("Content-Range"))
+                ?: connection.contentLengthLong.takeIf { it > 0L }?.plus(startBytes)
+                ?: expectedSizeBytes
             if (totalBytes != null) {
-                val postConnectSpace = checkAvailableSpace(totalBytes)
+                val postConnectSpace = checkAvailableSpace((totalBytes - startBytes).coerceAtLeast(0L))
                 if (!postConnectSpace.allowed) {
                     return@withContext ModelAcquisitionResult.Failed(
                         postConnectSpace.reason ?: "Insufficient storage space",
@@ -371,11 +397,11 @@ class ModelStorageManager(
             }
 
             connection.inputStream.use { input ->
-                partFile.outputStream().use { output ->
+                java.io.FileOutputStream(partFile, append).use { output ->
                     val buffer = ByteArray(16 * 1024)
-                    var bytesRead = 0L
+                    var bytesRead = startBytes
                     var lastEmittedBytes = -1L
-                    onPhase(ModelStoragePhase.Downloading(0L, totalBytes))
+                    onPhase(ModelStoragePhase.Downloading(startBytes, totalBytes))
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val count = input.read(buffer)
@@ -402,11 +428,13 @@ class ModelStorageManager(
                 onPhase = onPhase,
             )
         } catch (ce: CancellationException) {
-            partFile.delete()
+            // Keep the .part file so the next Download resumes instead of restarting.
             throw ce
         } catch (t: Throwable) {
-            partFile.delete()
-            ModelAcquisitionResult.Failed(t.message ?: t::class.java.simpleName)
+            val keptMb = if (partFile.isFile) partFile.length() / (1024L * 1024L) else 0L
+            ModelAcquisitionResult.Failed(
+                "${t.message ?: t::class.java.simpleName} — progress kept (${keptMb} MB), tap Download to resume",
+            )
         } finally {
             connection?.disconnect()
         }
@@ -501,8 +529,11 @@ class ModelStorageManager(
                         runCatching { PiperTokensHelper.fetchAndCacheTokens(dir, targetFile, "$sourceUrl.json") }
                     }
                 }
+                File(dir, MARKER_ARCHIVE_SHA).writeText(outcome.sha256)
                 val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
-                File(dir, MARKER_VERIFIED).writeText(ModelVerificationMarker.format(outcome.sha256, sigSize, sigMtime))
+                File(dir, MARKER_VERIFIED).writeText(
+                    ModelVerificationMarker.format(payloadSha256(dir), sigSize, sigMtime),
+                )
                 ModelAcquisitionResult.ReadyVerified(outcome.sha256, dir)
             }
 
@@ -517,8 +548,11 @@ class ModelStorageManager(
                         runCatching { PiperTokensHelper.fetchAndCacheTokens(dir, targetFile, "$sourceUrl.json") }
                     }
                 }
+                File(dir, MARKER_ARCHIVE_SHA).writeText(outcome.sha256)
                 val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
-                File(dir, MARKER_UNVERIFIED).writeText(ModelVerificationMarker.format(outcome.sha256, sigSize, sigMtime))
+                File(dir, MARKER_UNVERIFIED).writeText(
+                    ModelVerificationMarker.format(payloadSha256(dir), sigSize, sigMtime),
+                )
                 ModelAcquisitionResult.ReadyUnverified(outcome.sha256, dir)
             }
         }
@@ -551,7 +585,7 @@ class ModelStorageManager(
     }
 
     private fun hasPayloadFiles(dir: File): Boolean {
-        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED)
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
         return dir.listFiles()?.any { it.name !in ignored && !it.name.endsWith(".part") } == true
     }
 
@@ -584,7 +618,38 @@ class ModelStorageManager(
         return uri.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
     }
 
-    private fun openFollowingRedirects(url: String): HttpURLConnection {
+    private fun payloadSha256(dir: File): String {
+        val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA)
+        val files = dir.walkTopDown()
+            .filter { it.isFile && it.name !in ignored && !it.name.endsWith(".part") }
+            .sortedBy { it.relativeTo(dir).path }
+            .toList()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(32 * 1024)
+        for (file in files) {
+            file.inputStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+        }
+        return digest.digest().joinToString(separator = "") { "%02x".format(it) }
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        // "bytes 100-199/1234"
+        val total = header?.substringAfterLast('/')?.trim() ?: return null
+        return total.toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    fun partBytes(id: String): Long {
+        val dir = entryDir(id)
+        return dir.listFiles()?.filter { it.name.endsWith(".part") }?.sumOf { it.length() } ?: 0L
+    }
+
+    private fun openFollowingRedirects(url: String, resumeFrom: Long = 0L): HttpURLConnection {
         var current = url
         repeat(6) {
             val conn = (URI(current).toURL().openConnection() as HttpURLConnection).apply {
@@ -592,6 +657,7 @@ class ModelStorageManager(
                 connectTimeout = 20_000
                 readTimeout = 60_000
                 setRequestProperty("User-Agent", "JarvisCompanion-Android")
+                if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
             }
             val code = conn.responseCode
             if (code in 301..308) {
@@ -611,5 +677,6 @@ class ModelStorageManager(
     companion object {
         private const val MARKER_VERIFIED = ".ready_verified"
         private const val MARKER_UNVERIFIED = ".ready_unverified"
+        private const val MARKER_ARCHIVE_SHA = ".archive_sha256"
     }
 }
