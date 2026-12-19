@@ -912,7 +912,10 @@ private class AppSpeechSpikeCoordinator(
         runCatching { loadManifest() }
             .onSuccess { entries ->
                 manifestEntries = entries
-                val uiEntries = entries.map { entry ->
+                // One model, one row: brain models live only in the brain section.
+                val uiEntries = entries
+                    .filter { it.kind !in setOf("slm-router", "local-llm") }
+                    .map { entry ->
                     val status = when (val persisted = storageManager.inspectState(entry.id)) {
                         PersistedModelState.NotDownloaded -> SpikeModelStatus.NotDownloaded
                         is PersistedModelState.ReadyVerified -> SpikeModelStatus.ReadyVerified(persisted.sha256)
