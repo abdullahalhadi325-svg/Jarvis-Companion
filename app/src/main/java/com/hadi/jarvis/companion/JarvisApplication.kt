@@ -615,34 +615,35 @@ class JarvisApplication :
                             val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
                             if (level >= 0 && scale > 0) level * 100 / scale else null
                         }
+                        val profile = runCatching { deviceProfiler.profile() }.getOrNull()
                         val decision = slmRouter.decide(
                             RouterInputs(
-                                userText = text,
+                                turnId = tid,
+                                transcript = text,
                                 complexity = if (toolLike) TaskComplexity.UNKNOWN else TaskComplexity.CONVERSATION,
-                                isSensitive = sensitive,
-                                slmReady = residentKind == "slm-router" && llamaBridge.isLoaded(),
-                                localLlmReady = readyKind("local-llm"),
-                                is4GbTier = runCatching {
-                                    deviceProfiler.profile().tier == DeviceHardwareTier.TIER_4GB
-                                }.getOrDefault(false),
-                                batteryPercent = batteryPct,
+                                internetKnown = null,
+                                batteryPercent = batteryPct ?: 50,
                                 isCharging = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ==
                                     BatteryManager.BATTERY_STATUS_CHARGING,
+                                speedNeeded = false,
+                                deviceTierLabel = profile?.tier?.displayName ?: "8GB",
+                                is4GbTier = profile?.tier == DeviceHardwareTier.TIER_4GB,
+                                slmReady = residentKind == "slm-router" && llamaBridge.isLoaded(),
+                                localLlmReady = readyKind("local-llm"),
                             ),
                         )
                         when (decision.path) {
                             RouterPath.ASK_USER, RouterPath.CLAUDE_OVERSIGHT -> {
                                 replyBn(
-                                    decision.captionBn.ifBlank {
-                                        "এটা আমি এখন নিজে করতে পারছি না। আরেকটু স্পষ্ট করে বলুন।"
-                                    },
+                                    decision.captionBn?.ifBlank { null }
+                                        ?: "এটা আমি এখন নিজে করতে পারছি না। আরেকটু স্পষ্ট করে বলুন।",
                                 )
                                 return@launch
                             }
                             RouterPath.SLM_LIGHT -> {
                                 val proposal = decision.proposal
                                 if (proposal != null) {
-                                    phase1Bus.publish(JarvisEvent.ToolProposed(proposal), turnId = turnId)
+                                    phase1Bus.publish(JarvisEvent.ToolProposed(proposal, FenceLevel.SAFE), turnId = turnId)
                                     return@launch
                                 }
                             }
@@ -3306,16 +3307,19 @@ private class AppVoiceLoopCoordinator(
     fun activeTurnId(): String? = listeningTurnId ?: speakingTurnId
 
     fun attachToBus() {
-        eventBus.subscribe { event, turnId ->
+        eventBus.subscribe { envelope ->
+            val event = envelope.event
+            val turnId = envelope.turnId
             when (event) {
-                is JarvisEvent.TalkTriggered -> startListening(turnId ?: newTurnId())
+                JarvisEvent.TalkTriggered -> startListening(turnId ?: newTurnId())
                 is JarvisEvent.DirectReplyReady -> speak(event.textBn, turnId)
-                is JarvisEvent.ClarificationRequested -> speak(event.questionBn, turnId)
+                is JarvisEvent.ClarificationRequested -> speak(event.textBn, turnId)
                 is JarvisEvent.ToolFinished -> {
-                    val text = event.proofBn.ifBlank { event.failureCaptionBn ?: "" }
+                    val text = event.receipt.proofBn?.ifBlank { null }
+                        ?: event.receipt.failureReasonBn ?: 
                     if (text.isNotBlank()) speak(text, turnId)
                 }
-                is JarvisEvent.StopTriggered -> stopAll()
+                JarvisEvent.StopTriggered -> stopAll()
                 is JarvisEvent.TurnCancelled -> {
                     if (turnId == listeningTurnId) stopListening()
                     if (turnId == speakingTurnId) stopSpeaking()
