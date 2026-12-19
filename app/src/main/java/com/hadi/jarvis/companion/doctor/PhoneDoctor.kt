@@ -90,7 +90,7 @@ class PhoneDoctor {
             )
         }
         val jarvisCostLine =
-            "Jarvis cost: ~${metrics.jarvisRamMb} MB RAM, ~${"%.1f".format(metrics.jarvisBatteryPctEstimate)}% battery (estimate), ${metrics.jarvisDataKb} KB data."
+            "Jarvis cost: ~${metrics.jarvisRamMb} MB RAM, ${metrics.jarvisDataKb} KB network data since boot. Battery share is not measured."
         val summaryBn =
             "ফোন রিপোর্ট: খালি জায়গা ${freeMb} MB, ${findings.size} টি বিষয়ে নজর দরকার।"
         return PhoneDoctorReport(

@@ -4688,7 +4688,12 @@ private class AppMp3ConsoleHost(
                 totalStorageBytes = appContext.filesDir.totalSpace,
                 jarvisRamMb = pssMb,
                 jarvisBatteryPctEstimate = 0.0,
-                jarvisDataKb = 0L,
+                jarvisDataKb = runCatching {
+                    val uid = android.os.Process.myUid()
+                    val rx = android.net.TrafficStats.getUidRxBytes(uid)
+                    val tx = android.net.TrafficStats.getUidTxBytes(uid)
+                    if (rx < 0 || tx < 0) 0L else (rx + tx) / 1024L
+                }.getOrDefault(0L),
                 duplicateBytes = 0L,
                 unusedAppCount = 0,
                 sensitivePermissionApps = 0,
@@ -4951,9 +4956,50 @@ private class AppJarvisHubHost(
     private val _state = MutableStateFlow(JarvisHubState())
     override val state: StateFlow<JarvisHubState> = _state.asStateFlow()
 
+    @Volatile
+    private var awaitingConsoleReply: Boolean = false
+
     init {
         loadPersistedState()
         refresh()
+        // Console replies come back here when the controller answers
+        // (audit P0: dispatched commands never returned to the console).
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            var lastCaption = phase1Host.caption.value
+            phase1Host.caption.collect { caption ->
+                if (awaitingConsoleReply && caption.isNotBlank() && caption != lastCaption) {
+                    awaitingConsoleReply = false
+                    val stamp = LocalTime.now()
+                        .format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+                    val msg = ConsoleMessageUi(
+                        id = "j-${System.nanoTime()}",
+                        sender = ConsoleSender.JARVIS,
+                        text = caption,
+                        timestampLabel = stamp,
+                        routerBadge = RouterBadge.LOCAL_LLM,
+                        receiptSummary = "Reply from controller",
+                        receiptVerified = false,
+                    )
+                    synchronized(consoleHistory) { consoleHistory.add(msg) }
+                    runCatching {
+                        db.addConsoleMessage(
+                            com.hadi.jarvis.companion.vault.PersistedConsoleMessage(
+                                id = msg.id,
+                                sender = msg.sender.name,
+                                text = msg.text,
+                                timestampLabel = stamp,
+                                routerBadge = msg.routerBadge?.name,
+                                receiptSummary = msg.receiptSummary,
+                                receiptVerified = false,
+                                createdEpochMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    refresh()
+                }
+                lastCaption = caption
+            }
+        }
     }
 
     private fun loadPersistedState() {
@@ -5195,7 +5241,7 @@ private class AppJarvisHubHost(
         val wakeRunning = WakeListeningService.isRunning
 
         val wizardSteps = permissionWizardHost.steps.value
-        val missingPerms = wizardSteps.count { !it.isGranted && it.statusLabel != "NOT NEEDED" }
+        val missingPerms = wizardSteps.count { !it.isGranted && !it.optional && !it.isManualCheck && it.statusLabel != "NOT NEEDED" }
 
         val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
         val qazaMap = prayerManager.qazaSnapshot()
@@ -5547,7 +5593,7 @@ private class AppJarvisHubHost(
                     "পরবর্তী নামাজ ${p.nextPrayerLabel} (${p.nextPrayerCountdown} বাকি) · ${p.hijriDate}",
                     RouterBadge.L0,
                     "L0 offline prayer calculation",
-                    true,
+                    false,
                 )
             }
             lower.contains("focus") -> {
@@ -5573,7 +5619,7 @@ private class AppJarvisHubHost(
                     "আজকের মোট খরচ: ${ledgerEngine.expenseSummaryBn()}",
                     RouterBadge.L0,
                     "Local ledger read",
-                    true,
+                    false,
                 )
             }
             lower.contains("health") || lower.contains("doctor") -> {
@@ -5581,7 +5627,7 @@ private class AppJarvisHubHost(
                     "ফোনের ফ্রি স্টোরেজ: ${appContext.filesDir.freeSpace / (1024L * 1024L)} MB · RAM: ${android.os.Debug.getPss() / 1024L} MB।",
                     RouterBadge.L0,
                     "Device stats read",
-                    true,
+                    false,
                 )
             }
             lower.contains("reminder") -> {
@@ -5594,6 +5640,7 @@ private class AppJarvisHubHost(
                 )
             }
             else -> {
+                awaitingConsoleReply = true
                 phase1Host.onTypedCommand(clean)
                 val targetBadge = if (onlineBrainHost.uiState.value.masterEnabled) RouterBadge.ONLINE else RouterBadge.LOCAL_LLM
                 ConsoleReply(
