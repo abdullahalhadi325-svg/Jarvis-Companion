@@ -5,8 +5,6 @@
 #ifndef AICHAT_LOGGING_H
 #define AICHAT_LOGGING_H
 
-#endif //AICHAT_LOGGING_H
-
 #pragma once
 #include <android/log.h>
 
@@ -61,3 +59,5 @@ static inline void aichat_android_log_callback(enum ggml_log_level level,
     if (!ai_should_log(prio)) return;
     __android_log_write(prio, LOG_TAG, text);
 }
+
+#endif //AICHAT_LOGGING_H

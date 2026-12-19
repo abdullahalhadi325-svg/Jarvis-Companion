@@ -5,7 +5,7 @@ plugins {
 android {
     namespace = "com.arm.aichat"
     compileSdk = 34
-    ndkVersion = "30.0.16248370"
+    ndkVersion = "29.0.13113456"
 
 
     defaultConfig {
@@ -20,8 +20,12 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DCMAKE_BUILD_TYPE=Release"
-                arguments += "-DCMAKE_MESSAGE_LOG_LEVEL=DEBUG"
-                arguments += "-DCMAKE_VERBOSE_MAKEFILE=ON"
+                // No DEBUG message log / verbose makefile: they flood AGP's
+                // CXX structured-log record on every configure/build.
+                // Cap Ninja compile parallelism (7 CPU variants, -O3 -g):
+                // unbounded jobs contend with Gradle/Kotlin on CI runners.
+                arguments += "-DCMAKE_JOB_POOLS=compile=3"
+                arguments += "-DCMAKE_JOB_POOL_COMPILE=compile"
 
                 arguments += "-DBUILD_SHARED_LIBS=ON"
                 arguments += "-DLLAMA_BUILD_APP=OFF"
@@ -30,7 +34,8 @@ android {
 
                 arguments += "-DGGML_NATIVE=OFF"
                 arguments += "-DGGML_BACKEND_DL=ON"
-                arguments += "-DGGML_CPU_ALL_VARIANTS=ON"
+                arguments += "-DGGML_CPU_ALL_VARIANTS=OFF"
+                arguments += "-DGGML_CPU_ARM_ARCH=armv8.2-a+fp16"
                 arguments += "-DGGML_LLAMAFILE=OFF"
             }
         }
@@ -41,7 +46,7 @@ android {
     externalNativeBuild {
         cmake {
             path("src/main/cpp/CMakeLists.txt")
-            version = "4.1.2"
+            version = "3.31.6"
         }
     }
     compileOptions {
@@ -94,6 +99,11 @@ val fetchLlamaVendor by tasks.registering {
 tasks.named("preBuild") { dependsOn(fetchLlamaVendor) }
 tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
     doFirst { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CONFIGURE_CMAKE_START") }
+    doLast { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::CONFIGURE_CMAKE_DONE") }
+}
+tasks.matching { it.name.startsWith("buildCMake") }.configureEach {
+    doFirst { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::BUILD_CMAKE_START") }
+    doLast { println("::warning file=third_party/llama_cpp/examples/llama.android/lib/build.gradle.kts,line=1::BUILD_CMAKE_DONE") }
 }
 tasks.matching { it.name.startsWith("configureCMake") || it.name.startsWith("buildCMake") }
     .configureEach { dependsOn(fetchLlamaVendor) }
