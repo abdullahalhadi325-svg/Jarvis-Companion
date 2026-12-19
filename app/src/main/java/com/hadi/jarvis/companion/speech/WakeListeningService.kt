@@ -33,8 +33,6 @@ class WakeListeningService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
-        isRunning = true
-        isRunning = true
         controller = (applicationContext as? WakeListeningControllerProvider)?.wakeListeningController
         ensureNotificationChannel()
     }
@@ -231,25 +229,7 @@ class WakeListeningService : Service() {
         super.onDestroy()
     }
 
-    override fun onDestroy() {
-        isRunning = false
-        super.onDestroy()
-    }
-
-    override fun onDestroy() {
-        isRunning = false
-        super.onDestroy()
-    }
-
     companion object {
-        @Volatile
-        var isRunning: Boolean = false
-            private set
-
-        @Volatile
-        var isRunning: Boolean = false
-            private set
-
         @Volatile
         var isRunning: Boolean = false
             private set

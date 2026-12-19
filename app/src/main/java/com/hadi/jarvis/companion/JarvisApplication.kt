@@ -4920,7 +4920,7 @@ private class AppJarvisHubHost(
 
     private fun persistEmergency() {
         prefs.edit()
-            .putString("emergency_backup_number", emergencyEngine.backupContactOrNull()?.fullNumber)
+            .putString("emergency_backup_number", emergencyEngine.backupContactOrNull()?.dialNumber())
             .putBoolean("emergency_test_passed", emergencyEngine.testPassedFlag())
             .putBoolean("emergency_person_informed", emergencyEngine.personInformedFlag())
             .putBoolean("emergency_armed", emergencyEngine.isRealContactArmed())
@@ -5807,8 +5807,7 @@ private class AppJarvisHubHost(
         if (clean.isEmpty()) return
         val id = "rem-${System.nanoTime()}"
         val nowMs = System.currentTimeMillis()
-pass  # reminder meta fixed separately
-                    if (alarmScheduled) " · alarm set" else "", 
+        val dueMs = parseReminderDueMs(clean, nowMs)
         runCatching {
             db.upsertRecord(
                 "reminder",
@@ -6410,13 +6409,13 @@ pass  # reminder meta fixed separately
             '৫' to '5', '৬' to '6', '৭' to '7', '৮' to '8', '৯' to '9',
         )
         val normalized = lower.map { bnDigits[it] ?: it }.joinToString("")
-        Regex("(\d+)\s*(মিনিট|minute|min)").find(normalized)?.let {
+        Regex("(\\d+)\\s*(মিনিট|minute|min)").find(normalized)?.let {
             return nowMs + it.groupValues[1].toLong() * 60_000L
         }
-        Regex("(\d+)\s*(ঘণ্টা|ঘন্টা|hour|hr)").find(normalized)?.let {
+        Regex("(\\d+)\\s*(ঘণ্টা|ঘন্টা|hour|hr)").find(normalized)?.let {
             return nowMs + it.groupValues[1].toLong() * 3_600_000L
         }
-        Regex("(\d{1,2}):(\d{2})").find(normalized)?.let {
+        Regex("(\\d{1,2}):(\\d{2})").find(normalized)?.let {
             val cal = java.util.Calendar.getInstance().apply {
                 timeInMillis = nowMs
                 set(java.util.Calendar.HOUR_OF_DAY, it.groupValues[1].toInt().coerceIn(0, 23))
