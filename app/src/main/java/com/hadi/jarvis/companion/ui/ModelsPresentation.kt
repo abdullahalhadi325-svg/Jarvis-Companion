@@ -156,7 +156,7 @@ object ModelsPresentation {
                 stateLabel = when {
                     entry.isActivating -> "Activating…"
                     entry.isTesting -> "Testing…"
-                    entry.isActive -> "Active · Ready (verified)"
+                    entry.isActive -> "Active — loads on first use · verified"
                     else -> "Ready (verified)"
                 },
                 tone = ModelRowTone.VERIFIED,
@@ -182,8 +182,8 @@ object ModelsPresentation {
                 stateLabel = when {
                     entry.isActivating -> "Activating…"
                     entry.isTesting -> "Testing…"
-                    entry.isActive && !entry.hasExpectedSha256 -> "Active · Ready (no pinned hash)"
-                    entry.isActive -> "Active · Ready (unverified)"
+                    entry.isActive && !entry.hasExpectedSha256 -> "Active — loads on first use · no pinned hash"
+                    entry.isActive -> "Active — loads on first use · unverified"
                     !entry.hasExpectedSha256 -> "Ready (no pinned hash)"
                     else -> "Ready (unverified)"
                 },

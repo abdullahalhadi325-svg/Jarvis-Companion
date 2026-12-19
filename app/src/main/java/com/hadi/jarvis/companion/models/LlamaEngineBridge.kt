@@ -6,6 +6,10 @@ import android.os.Debug
 import android.os.SystemClock
 import com.arm.aichat.AiChat
 import com.arm.aichat.InferenceEngine
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.core.MemoryGuardDecision
+import com.hadi.jarvis.companion.core.MemoryGuardPolicy
+import com.hadi.jarvis.companion.core.ModelFileCompleteness
 import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -51,7 +55,11 @@ class RealLlamaEngineBridge(
     override val loadedModelId: String? get() = currentModelId
     override val coldLoadTimeMs: Long? get() = lastColdLoadMs
 
+    @Volatile
+    private var engineInitialized: Boolean = false
+
     private val engine: InferenceEngine by lazy {
+        engineInitialized = true
         AiChat.getInferenceEngine(context)
     }
 
@@ -61,15 +69,7 @@ class RealLlamaEngineBridge(
             return false
         }
 
-        // Validate GGUF magic header ("GGUF" in ASCII: 0x47, 0x47, 0x55, 0x46)
-        val header = ByteArray(4)
-        val readBytes = modelFile.inputStream().use { it.read(header) }
-        if (readBytes < 4 ||
-            header[0] != 'G'.code.toByte() ||
-            header[1] != 'G'.code.toByte() ||
-            header[2] != 'U'.code.toByte() ||
-            header[3] != 'F'.code.toByte()
-        ) {
+        if (!ModelFileCompleteness.hasGgufMagic(modelFile)) {
             _state.value = LlamaBridgeState.Error(modelId, "Corrupt model: invalid GGUF magic header")
             return false
         }
@@ -81,20 +81,23 @@ class RealLlamaEngineBridge(
             _state.value = LlamaBridgeState.Error(modelId, "Generation in progress; stop it before loading another model")
             return false
         }
-        // RAM headroom: mmap still needs working set + KV cache. Refuse honestly
-        // instead of letting the native side OOM-kill the whole app.
+
+        // RAM headroom guard: accounts for model working set + 2048-token KV cache + safety reserve.
         val availBytes = runCatching {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val info = ActivityManager.MemoryInfo()
             am?.getMemoryInfo(info)
             info.availMem
         }.getOrDefault(Long.MAX_VALUE)
-        val neededBytes = (modelFile.length() * 3L / 4L) + 300L * 1024L * 1024L
-        if (availBytes < neededBytes) {
-            _state.value = LlamaBridgeState.Error(
-                modelId,
-                "Not enough free RAM to load safely (${availBytes / (1024 * 1024)} MB free, need about ${neededBytes / (1024 * 1024)} MB). Close other apps and retry.",
-            )
+        val requiredBytes = MemoryGuardPolicy.estimateLlamaWorkingSetBytes(modelFile.length())
+        val decision = MemoryGuardPolicy.evaluate(
+            targetEngine = if (modelId.contains("0.6b", ignoreCase = true)) EngineId.SLM else EngineId.LLM,
+            targetRequiredBytes = requiredBytes,
+            availableRamBytes = availBytes,
+            resident = emptyList(),
+        )
+        if (decision is MemoryGuardDecision.Refuse) {
+            _state.value = LlamaBridgeState.Error(modelId, decision.reasonEn)
             return false
         }
 
@@ -136,13 +139,14 @@ class RealLlamaEngineBridge(
     }
 
     override fun unloadModel() {
-        // Vendor cleanUp() throws outside ModelReady/Error and runBlocking-waits
-        // on its dispatcher; only call it when it is actually valid.
-        val vendorState = runCatching { engine.state.value }.getOrNull()
-        if (vendorState is InferenceEngine.State.ModelReady ||
-            vendorState is InferenceEngine.State.Error
-        ) {
-            runCatching { engine.cleanUp() }
+        // Avoid triggering lazy System.loadLibrary("ai-chat") just to unload a model that was never loaded.
+        if (engineInitialized) {
+            val vendorState = runCatching { engine.state.value }.getOrNull()
+            if (vendorState is InferenceEngine.State.ModelReady ||
+                vendorState is InferenceEngine.State.Error
+            ) {
+                runCatching { engine.cleanUp() }
+            }
         }
         currentModelId = null
         lastColdLoadMs = null
@@ -150,6 +154,7 @@ class RealLlamaEngineBridge(
     }
 
     override fun cancelGeneration() {
+        if (!engineInitialized) return
         // Cancel != unload: stop token generation, keep the model resident.
         runCatching { engine.cancelGeneration() }
     }
@@ -164,8 +169,9 @@ class RealLlamaEngineBridge(
             ?: return kotlinx.coroutines.flow.flow {
                 throw IllegalStateException("No model loaded")
             }
+        val safePredict = predictLength.coerceIn(16, 512)
         _state.value = LlamaBridgeState.Generating(modelId)
-        return engine.sendUserPrompt(prompt, predictLength).onCompletion {
+        return engine.sendUserPrompt(prompt, safePredict).onCompletion {
             // Always return to Ready (success, error or cancel) so the next
             // turn does not unload+reload the whole model.
             if (currentModelId == modelId && _state.value is LlamaBridgeState.Generating) {
@@ -175,7 +181,10 @@ class RealLlamaEngineBridge(
     }
 
     override suspend fun benchmark(pp: Int, tg: Int, pl: Int, nr: Int): String {
-        return engine.bench(pp, tg, pl, nr)
+        if (!engineInitialized || currentModelId == null) {
+            return "No model loaded"
+        }
+        return engine.bench(pp.coerceIn(8, 256), tg.coerceIn(8, 128), pl.coerceIn(8, 128), nr.coerceIn(1, 3))
     }
 
     override fun getPssBytes(): Long {

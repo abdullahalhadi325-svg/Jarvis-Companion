@@ -41,6 +41,34 @@ internal object PiperTokensHelper {
         return fetchAndCacheTokens(ttsDir, ttsModelFile, configUrl)
     }
 
+    /**
+     * Offline-safe resolver used during TTS preflight/playback: NEVER performs
+     * network I/O. Uses an existing non-empty tokens.txt or converts a local
+     * .onnx.json config file if present.
+     */
+    fun ensureLocalTokensFileOnly(ttsDir: File, ttsModelFile: File): File {
+        val existingTokens = ttsDir.walkTopDown()
+            .maxDepth(3)
+            .firstOrNull { it.isFile && it.name == "tokens.txt" && it.length() > 0L }
+        if (existingTokens != null) {
+            return existingTokens
+        }
+
+        val existingConfigJson = ttsDir.walkTopDown()
+            .maxDepth(3)
+            .firstOrNull { it.isFile && it.name.endsWith(".onnx.json", ignoreCase = true) && it.length() > 0L }
+        if (existingConfigJson != null) {
+            return writeTokensFromConfigJson(
+                configJsonText = existingConfigJson.readText(Charsets.UTF_8),
+                targetDir = ttsModelFile.parentFile ?: ttsDir,
+            )
+        }
+
+        throw IllegalStateException(
+            "Missing Piper tokens.txt and .onnx.json in ${ttsDir.name} — tap Verify while online or re-download.",
+        )
+    }
+
     fun fetchAndCacheTokens(ttsDir: File, ttsModelFile: File, configUrl: String): File {
         val configFile = File(ttsModelFile.parentFile ?: ttsDir, "${ttsModelFile.name}.json")
         val partFile = File(configFile.parentFile, "${configFile.name}.part")

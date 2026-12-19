@@ -166,6 +166,14 @@ private fun JarvisApp(
     val wizardProvider = appContext as PermissionWizardHostProvider
     val activityLogProvider = appContext as ActivityLogHostProvider
     val mp3ConsoleProvider = appContext as Mp3ConsoleHostProvider
+    val engineHealthHost = remember(appContext) {
+        (appContext as EngineHealthHostProvider).engineHealthHost
+    }
+    val engineDiagnostics by engineHealthHost.diagnostics.collectAsStateWithLifecycle()
+    val engineStatusNotice by engineHealthHost.statusNotice.collectAsStateWithLifecycle()
+    val testToneStatus by engineHealthHost.testToneStatus.collectAsStateWithLifecycle()
+    val testToneRunning by engineHealthHost.testToneRunning.collectAsStateWithLifecycle()
+    val engineActionStatus by engineHealthHost.engineActionStatus.collectAsStateWithLifecycle()
 
     val topLevelRoutes = remember {
         setOf(ROUTE_HOME, ROUTE_FEATURES, ROUTE_MODELS, ROUTE_SETTINGS_HUB)
@@ -247,6 +255,11 @@ private fun JarvisApp(
                         onOpenPermissionWizard = { openRoute(ROUTE_PERMISSION_WIZARD) },
                         onDismissWizardBanner = hubHost::dismissWizardBanner,
                         onToggleOverlay = hubHost::setOverlayOrbEnabled,
+                        statusNotice = engineStatusNotice,
+                        quarantinedEngines = engineDiagnostics.quarantined,
+                        safeModeNoticeDismissed = engineDiagnostics.safeModeNoticeDismissed,
+                        onDismissSafeModeNotice = engineHealthHost::dismissSafeModeNotice,
+                        onRetryQuarantined = engineHealthHost::retryQuarantinedEngine,
                     )
                 }
                 composable(ROUTE_CONSOLE) {
@@ -320,6 +333,14 @@ private fun JarvisApp(
                             }
                             openRoute(target)
                         },
+                        engineDiagnostics = engineDiagnostics,
+                        testToneStatus = testToneStatus,
+                        testToneRunning = testToneRunning,
+                        engineActionStatus = engineActionStatus,
+                        onRefreshEngineDiagnostics = engineHealthHost::refreshDiagnostics,
+                        onPlayTestTone = engineHealthHost::playTestTone,
+                        onTestEngine = engineHealthHost::runEngineSelfTest,
+                        onRetryQuarantined = engineHealthHost::retryQuarantinedEngine,
                     )
                 }
                 composable(ROUTE_SPEECH_SPIKE) {

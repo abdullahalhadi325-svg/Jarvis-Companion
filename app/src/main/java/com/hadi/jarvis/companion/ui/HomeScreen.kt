@@ -21,13 +21,15 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.exclude
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -72,6 +74,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hadi.jarvis.companion.R
 import com.hadi.jarvis.companion.controller.JarvisState
 import com.hadi.jarvis.companion.core.ActionReceipt
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.core.QuarantineEntry
 import com.hadi.jarvis.companion.orb.OrbGeometry
 import com.hadi.jarvis.companion.orb.OrbOverlayController
 import com.hadi.jarvis.companion.orb.OrbSurfaceView
@@ -109,6 +113,11 @@ fun HomeScreen(
     onOpenPermissionWizard: () -> Unit = {},
     onDismissWizardBanner: () -> Unit = {},
     onToggleOverlay: (Boolean) -> Unit = {},
+    statusNotice: String? = null,
+    quarantinedEngines: List<QuarantineEntry> = emptyList(),
+    safeModeNoticeDismissed: Boolean = false,
+    onDismissSafeModeNotice: () -> Unit = {},
+    onRetryQuarantined: (EngineId) -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -239,7 +248,9 @@ fun HomeScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.ime))
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            )
             .padding(horizontal = JarvisSpacing.md),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -362,6 +373,81 @@ fun HomeScreen(
                 }
             }
 
+            AnimatedVisibility(visible = quarantinedEngines.isNotEmpty() && !safeModeNoticeDismissed) {
+                Surface(
+                    shape = RoundedCornerShape(JarvisRadius.md),
+                    color = JarvisColors.Surface,
+                    border = BorderStroke(1.dp, JarvisColors.StatusWarning.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = JarvisSpacing.sm)
+                        .testTag("home_safe_mode_notice"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Safe Mode: ${quarantinedEngines.size} engine paused",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = JarvisColors.StatusWarning,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onDismissSafeModeNotice)
+                                    .padding(horizontal = 10.dp)
+                                    .testTag("safe_mode_dismiss"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Hide",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = JarvisColors.TextSecondary,
+                                )
+                            }
+                        }
+                        quarantinedEngines.forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.engineId.displayName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = JarvisColors.TextPrimary,
+                                    )
+                                    Text(
+                                        text = entry.reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = JarvisColors.TextSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                GlassPillButton(
+                                    label = "Retry",
+                                    accent = true,
+                                    onClick = { onRetryQuarantined(entry.engineId) },
+                                    modifier = Modifier
+                                        .padding(start = JarvisSpacing.xs)
+                                        .testTag("safe_mode_retry_${entry.engineId.name.lowercase()}"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Center Golden Particle Orb (OrbShader.kt preserved byte-identical!)
             Box(
                 modifier = Modifier
@@ -394,9 +480,9 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(JarvisSpacing.sm))
 
             Text(
-                text = statePres.label,
+                text = statusNotice?.takeIf { it.isNotBlank() } ?: statePres.label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (statePres.isActive) JarvisColors.AccentGold else JarvisColors.TextSecondary,
+                color = if (!statusNotice.isNullOrBlank() || statePres.isActive) JarvisColors.AccentGold else JarvisColors.TextSecondary,
                 modifier = Modifier.testTag("home_state_label"),
             )
 
@@ -493,6 +579,7 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 600.dp)
+                .navigationBarsPadding()
                 .imePadding()
                 .padding(bottom = if (imeVisible) 8.dp else 78.dp),
             verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),

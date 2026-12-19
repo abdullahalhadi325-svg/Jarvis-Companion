@@ -6,6 +6,12 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import com.hadi.jarvis.companion.core.CompletenessResult
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.core.EngineOpResult
+import com.hadi.jarvis.companion.core.ModelFileCompleteness
+import com.hadi.jarvis.companion.core.PcmAudioStats
+import com.hadi.jarvis.companion.core.PcmPlaybackMath
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -84,6 +90,14 @@ internal class SherpaSpeechEngine(
         micMutex.withLock {
             stopKwsUnlocked()
             stopVadSttUnlocked()
+
+            when (val check = ModelFileCompleteness.check(modelDir, "kws")) {
+                is CompletenessResult.Incomplete -> {
+                    onEvent(KwsEngineEvent.Failed(check.reason))
+                    return
+                }
+                is CompletenessResult.Complete -> Unit
+            }
 
             val files = resolveTransducerFiles(modelDir)
             if (files == null) {
@@ -196,7 +210,22 @@ internal class SherpaSpeechEngine(
             stopVadSttUnlocked()
             stopKwsUnlocked()
 
-            val vadModel = findFile(vadDir) { it.name.endsWith(".onnx", ignoreCase = true) }
+            when (val vadCheck = ModelFileCompleteness.check(vadDir, "vad")) {
+                is CompletenessResult.Incomplete -> {
+                    onEvent(VadSttEngineEvent.Failed(vadCheck.reason))
+                    return
+                }
+                is CompletenessResult.Complete -> Unit
+            }
+            when (val sttCheck = ModelFileCompleteness.check(sttDir, "stt")) {
+                is CompletenessResult.Incomplete -> {
+                    onEvent(VadSttEngineEvent.Failed(sttCheck.reason))
+                    return
+                }
+                is CompletenessResult.Complete -> Unit
+            }
+
+            val vadModel = findFile(vadDir) { it.name.endsWith(".onnx", ignoreCase = true) && it.length() > 0L }
             if (vadModel == null) {
                 onEvent(VadSttEngineEvent.Failed("Missing Silero VAD .onnx model in ${vadDir.name}"))
                 return
@@ -355,7 +384,22 @@ internal class SherpaSpeechEngine(
             return
         }
 
-        val ttsModelFile = findFile(ttsDir) { it.name.endsWith(".onnx", ignoreCase = true) }
+        when (val ttsCheck = ModelFileCompleteness.check(ttsDir, "tts")) {
+            is CompletenessResult.Incomplete -> {
+                onEvent(TtsEngineEvent.Failed(ttsCheck.reason))
+                return
+            }
+            is CompletenessResult.Complete -> Unit
+        }
+        when (val espeakCheck = ModelFileCompleteness.check(espeakDataDir, "tts-data")) {
+            is CompletenessResult.Incomplete -> {
+                onEvent(TtsEngineEvent.Failed(espeakCheck.reason))
+                return
+            }
+            is CompletenessResult.Complete -> Unit
+        }
+
+        val ttsModelFile = findFile(ttsDir) { it.name.endsWith(".onnx", ignoreCase = true) && it.length() > 0L }
         if (ttsModelFile == null) {
             onEvent(TtsEngineEvent.Failed("Missing Piper TTS .onnx model in ${ttsDir.name}"))
             return
@@ -371,7 +415,7 @@ internal class SherpaSpeechEngine(
 
         val loadAttempt = withContext(Dispatchers.IO) {
             runCatching {
-                val tokensFile = PiperTokensHelper.ensureTokensFile(ttsDir, ttsModelFile)
+                val tokensFile = PiperTokensHelper.ensureLocalTokensFileOnly(ttsDir, ttsModelFile)
                 synchronized(nativeLock) {
                     val key = "${ttsModelFile.absolutePath}|${tokensFile.absolutePath}|${dataDir.absolutePath}"
                     val existing = offlineTts
@@ -452,6 +496,279 @@ internal class SherpaSpeechEngine(
     }
 
     override fun isMicInUse(): Boolean = kwsRunning.get() || vadSttRunning.get()
+
+    override fun residentEngines(): Set<EngineId> = synchronized(nativeLock) {
+        buildSet {
+            if (kwsSpotter != null) add(EngineId.KWS)
+            if (vadDetector != null) add(EngineId.VAD)
+            if (sttRecognizer != null) add(EngineId.STT)
+            if (offlineTts != null) add(EngineId.TTS)
+        }
+    }
+
+    override fun releaseEngine(engineId: EngineId) {
+        synchronized(nativeLock) {
+            when (engineId) {
+                EngineId.KWS -> {
+                    kwsSpotter?.release()
+                    kwsSpotter = null
+                    kwsLoadedKey = null
+                }
+                EngineId.VAD -> {
+                    vadDetector?.release()
+                    vadDetector = null
+                    vadLoadedKey = null
+                }
+                EngineId.STT -> {
+                    sttRecognizer?.release()
+                    sttRecognizer = null
+                    sttLoadedKey = null
+                }
+                EngineId.TTS -> {
+                    offlineTts?.release()
+                    offlineTts = null
+                    ttsLoadedKey = null
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    override suspend fun playTestTone(
+        freqHz: Float,
+        durationMs: Int,
+    ): EngineOpResult<PcmAudioStats> = ttsSpeakMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val sampleRate = 22_050
+            val pcm16 = PcmPlaybackMath.generateSineTone(
+                freqHz = freqHz,
+                durationMs = durationMs,
+                sampleRateHz = sampleRate,
+                amplitude = 0.42f,
+            )
+            val stats = PcmPlaybackMath.computeStatsPcm16(pcm16, sampleRate)
+            var track: AudioTrack? = null
+            try {
+                ttsCancelled.set(false)
+                val minBufBytes = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBufBytes <= 0) {
+                    return@withContext EngineOpResult.Failed("AudioTrack min buffer failed ($minBufBytes)")
+                }
+                val bufferBytes = maxOf(minBufBytes * 2, pcm16.size * 2)
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                activeAudioTrack = track
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    return@withContext EngineOpResult.Failed("AudioTrack not initialized for test tone")
+                }
+                track.setVolume(1.0f)
+                track.play()
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    return@withContext EngineOpResult.Failed("AudioTrack did not enter PLAYING state")
+                }
+                var offset = 0
+                val chunkSize = 1024
+                while (offset < pcm16.size && !ttsCancelled.get()) {
+                    val count = minOf(chunkSize, pcm16.size - offset)
+                    val written = track.write(pcm16, offset, count, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) {
+                        return@withContext EngineOpResult.Failed("AudioTrack write failed ($written)")
+                    }
+                    offset += written
+                    onTtsLevel(PcmPlaybackMath.computeChunkLevel(pcm16, offset - written, written))
+                }
+                val deadline = System.currentTimeMillis() + stats.durationMs + 2500L
+                while (!ttsCancelled.get() && track.playbackHeadPosition < offset && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(15)
+                }
+                EngineOpResult.Success(stats)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                EngineOpResult.Failed("Test tone failed: ${t.message ?: t::class.java.simpleName}")
+            } finally {
+                onTtsLevel(0f)
+                activeAudioTrack = null
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
+            }
+        }
+    }
+
+    override suspend fun testSttLoadAndDecode(
+        sttDir: File,
+        vadDir: File?,
+    ): EngineOpResult<String> = withContext(Dispatchers.IO) {
+        when (val sttCheck = ModelFileCompleteness.check(sttDir, "stt")) {
+            is CompletenessResult.Incomplete -> return@withContext EngineOpResult.Failed(sttCheck.reason)
+            is CompletenessResult.Complete -> Unit
+        }
+        val sttFiles = resolveTransducerFiles(sttDir)
+            ?: return@withContext EngineOpResult.Failed("Missing STT transducer files (encoder/decoder/joiner/tokens.txt)")
+
+        // If VAD dir provided, verify it exists cleanly as well (never fatal if owner only tests STT).
+        val vadNote = if (vadDir != null) {
+            when (val vc = ModelFileCompleteness.check(vadDir, "vad")) {
+                is CompletenessResult.Complete -> "VAD OK"
+                is CompletenessResult.Incomplete -> "VAD missing"
+            }
+        } else {
+            "VAD skipped"
+        }
+
+        val startNanos = nanoTimeSource()
+        var tempRecognizer: OnlineRecognizer? = null
+        var createdTemp = false
+        try {
+            val recognizer = synchronized(nativeLock) {
+                val existing = sttRecognizer
+                if (existing != null && sttLoadedKey == sttDir.absolutePath) {
+                    existing
+                } else {
+                    val config = OnlineRecognizerConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = sttFiles.encoder.absolutePath,
+                                decoder = sttFiles.decoder.absolutePath,
+                                joiner = sttFiles.joiner.absolutePath,
+                            ),
+                            tokens = sttFiles.tokens.absolutePath,
+                            numThreads = 1,
+                            debug = false,
+                            provider = "cpu",
+                        ),
+                        endpointConfig = EndpointConfig(
+                            rule1 = EndpointRule(false, 2.4f, 0.0f),
+                            rule2 = EndpointRule(true, 0.8f, 0.0f),
+                            rule3 = EndpointRule(false, 0.0f, 20.0f),
+                        ),
+                        enableEndpoint = true,
+                        decodingMethod = "greedy_search",
+                        maxActivePaths = 4,
+                    )
+                    createdTemp = true
+                    OnlineRecognizer(assetManager = null, config = config).also { tempRecognizer = it }
+                }
+            }
+            val loadMs = (nanoTimeSource() - startNanos) / 1_000_000.0
+            val stream = recognizer.createStream()
+            try {
+                val testClip = PcmPlaybackMath.generateTestSpeechPulse(durationMs = 800, sampleRateHz = SAMPLE_RATE_HZ)
+                stream.acceptWaveform(testClip, SAMPLE_RATE_HZ)
+                stream.inputFinished()
+                while (recognizer.isReady(stream)) {
+                    recognizer.decode(stream)
+                }
+                val decoded = recognizer.getResult(stream).text.trim()
+                val decodedSummary = if (decoded.isEmpty()) "(no speech words in synthetic pulse — decode OK)" else "\"$decoded\""
+                EngineOpResult.Success(
+                    "STT loaded & decoded in ${String.format(java.util.Locale.US, "%.0f", loadMs)} ms · $vadNote · out: $decodedSummary",
+                )
+            } finally {
+                runCatching { stream.release() }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            EngineOpResult.Failed("STT load/decode failed: ${t.message ?: t::class.java.simpleName}")
+        } finally {
+            // Never leave a second recognizer resident after Test.
+            if (createdTemp) {
+                runCatching { tempRecognizer?.release() }
+            }
+        }
+    }
+
+    override suspend fun testKwsLoad(
+        kwsDir: File,
+        threshold: Float,
+    ): EngineOpResult<String> = withContext(Dispatchers.IO) {
+        when (val check = ModelFileCompleteness.check(kwsDir, "kws")) {
+            is CompletenessResult.Incomplete -> return@withContext EngineOpResult.Failed(check.reason)
+            is CompletenessResult.Complete -> Unit
+        }
+        val files = resolveTransducerFiles(kwsDir)
+            ?: return@withContext EngineOpResult.Failed("Missing KWS transducer files")
+        val keywordsFile = resolveOrBuildJarvisKeywordsFile(kwsDir, files.tokens)
+            ?: return@withContext EngineOpResult.Failed("Could not build 'jarvis' keywords from tokens.txt")
+
+        var tempSpotter: KeywordSpotter? = null
+        var createdTemp = false
+        val startNanos = nanoTimeSource()
+        try {
+            val spotter = synchronized(nativeLock) {
+                val existing = kwsSpotter
+                if (existing != null && kwsLoadedKey?.startsWith(kwsDir.absolutePath) == true) {
+                    existing
+                } else {
+                    val config = KeywordSpotterConfig(
+                        featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
+                        modelConfig = OnlineModelConfig(
+                            transducer = OnlineTransducerModelConfig(
+                                encoder = files.encoder.absolutePath,
+                                decoder = files.decoder.absolutePath,
+                                joiner = files.joiner.absolutePath,
+                            ),
+                            tokens = files.tokens.absolutePath,
+                            numThreads = 1,
+                            debug = false,
+                            provider = "cpu",
+                        ),
+                        maxActivePaths = 4,
+                        keywordsFile = keywordsFile.absolutePath,
+                        keywordsScore = 1.0f,
+                        keywordsThreshold = threshold,
+                        numTrailingBlanks = 1,
+                    )
+                    createdTemp = true
+                    KeywordSpotter(assetManager = null, config = config).also { tempSpotter = it }
+                }
+            }
+            val loadMs = (nanoTimeSource() - startNanos) / 1_000_000.0
+            val stream = spotter.createStream()
+            try {
+                val pulse = PcmPlaybackMath.generateTestSpeechPulse(durationMs = 400, sampleRateHz = SAMPLE_RATE_HZ)
+                stream.acceptWaveform(pulse, SAMPLE_RATE_HZ)
+                stream.inputFinished()
+                while (spotter.isReady(stream)) {
+                    spotter.decode(stream)
+                }
+                EngineOpResult.Success(
+                    "KWS loaded in ${String.format(java.util.Locale.US, "%.0f", loadMs)} ms · keywords: ${keywordsFile.name}",
+                )
+            } finally {
+                runCatching { stream.release() }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            EngineOpResult.Failed("KWS load failed: ${t.message ?: t::class.java.simpleName}")
+        } finally {
+            if (createdTemp) {
+                runCatching { tempSpotter?.release() }
+            }
+        }
+    }
 
     override fun releaseAll() {
         kwsRunning.set(false)
@@ -753,69 +1070,141 @@ internal class SherpaSpeechEngine(
         onEvent: (TtsEngineEvent) -> Unit,
     ) {
         var audioTrack: AudioTrack? = null
-        var totalSamples = 0
         val sampleRate = tts.sampleRate()
         try {
-            // Generate fully first: callback only copies chunks, no Android
-            // API inside the JNI callback (crash/silent-failure guard).
+            if (sampleRate <= 0) {
+                onEvent(TtsEngineEvent.Failed("TTS model returned invalid sample rate ($sampleRate Hz)"))
+                return
+            }
+            // Generate fully first: callback only copies chunks, no Android API inside JNI callback.
             val chunks = mutableListOf<FloatArray>()
-            tts.generateWithCallback(text, 0, (1.0f / ttsSpeed.coerceIn(0.6f, 1.6f))) { chunk ->
+            val effectiveSpeed = ttsSpeed.coerceIn(0.6f, 1.6f)
+            tts.generateWithCallback(text, 0, effectiveSpeed) { chunk ->
                 if (ttsCancelled.get()) return@generateWithCallback 0
                 if (chunk.isNotEmpty()) chunks.add(chunk.copyOf())
                 if (ttsCancelled.get()) 0 else 1
             }
-            totalSamples = chunks.sumOf { it.size }
-            if (ttsCancelled.get()) { onEvent(TtsEngineEvent.Stopped()); return }
-            if (totalSamples == 0) { onEvent(TtsEngineEvent.Failed("TTS generated 0 audio samples")); return }
-            var peak = 0f
-            for (c in chunks) for (v in c) { val a = kotlin.math.abs(v); if (a > peak) peak = a }
-            if (peak < 0.001f) { onEvent(TtsEngineEvent.Failed("TTS generated silent audio (peak $peak)")); return }
-            val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-            if (minBuf <= 0) { onEvent(TtsEngineEvent.Failed("AudioTrack min buffer failed ($minBuf)")); return }
+            val totalSamples = chunks.sumOf { it.size }
+            if (ttsCancelled.get()) {
+                onEvent(TtsEngineEvent.Stopped())
+                return
+            }
+            if (totalSamples == 0) {
+                onEvent(TtsEngineEvent.Failed("TTS generated 0 audio samples"))
+                return
+            }
+
+            // Combine into single float array -> sanitize NaN/Inf -> compute stats -> convert to 16-bit PCM.
+            // 16-bit PCM is universally supported across EMUI / Android 10 AudioFlinger HALs.
+            val combinedFloat = FloatArray(totalSamples)
+            var cursor = 0
+            for (c in chunks) {
+                System.arraycopy(c, 0, combinedFloat, cursor, c.size)
+                cursor += c.size
+            }
+            val floatStats = PcmPlaybackMath.computeStats(combinedFloat, sampleRate)
+            if (floatStats.isNearSilence) {
+                onEvent(
+                    TtsEngineEvent.Failed(
+                        "voice model produced silence (samples=$totalSamples, peak=${String.format(java.util.Locale.US, "%.4f", floatStats.peak)}, rate=$sampleRate Hz)",
+                    ),
+                )
+                return
+            }
+            val pcm16 = PcmPlaybackMath.floatToPcm16(combinedFloat, gain = 1.0f)
+            val pcmStats = PcmPlaybackMath.computeStatsPcm16(pcm16, sampleRate)
+
+            val minBufBytes = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            if (minBufBytes <= 0) {
+                onEvent(TtsEngineEvent.Failed("AudioTrack min buffer failed ($minBufBytes)"))
+                return
+            }
+            val bufferSizeBytes = maxOf(minBufBytes * 2, minOf(pcm16.size * 2, sampleRate * 2 * 2))
             val track = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setBufferSizeInBytes(minBuf * 2)
-                .setTransferMode(AudioTrack.MODE_STREAM).build()
-            audioTrack = track; activeAudioTrack = track
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferSizeBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            audioTrack = track
+            activeAudioTrack = track
             if (track.state != AudioTrack.STATE_INITIALIZED) {
-                onEvent(TtsEngineEvent.Failed("AudioTrack not initialized")); return
+                onEvent(TtsEngineEvent.Failed("AudioTrack not initialized (state=${track.state})"))
+                return
             }
-            track.setVolume(1.0f); track.play()
+            track.setVolume(1.0f)
+            track.play()
             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                onEvent(TtsEngineEvent.Failed("AudioTrack did not start playing")); return
+                onEvent(TtsEngineEvent.Failed("AudioTrack did not start playing (playState=${track.playState})"))
+                return
             }
-            var written = 0; var first = true
-            for (chunk in chunks) {
-                if (ttsCancelled.get()) break
-                var off = 0
-                while (off < chunk.size && !ttsCancelled.get()) {
-                    val n = track.write(chunk, off, chunk.size - off, AudioTrack.WRITE_BLOCKING)
-                    if (n <= 0) throw IllegalStateException("AudioTrack write failed ($n)")
-                    off += n; written += n
-                    if (first) { first = false
-                        onEvent(TtsEngineEvent.FirstAudioOutput((nanoTimeSource()-tapStartNanos)/1_000_000.0, sampleRate)) }
+
+            var writtenSamples = 0
+            var first = true
+            val chunkSize = 1024
+            while (writtenSamples < pcm16.size && !ttsCancelled.get()) {
+                val count = minOf(chunkSize, pcm16.size - writtenSamples)
+                val n = track.write(pcm16, writtenSamples, count, AudioTrack.WRITE_BLOCKING)
+                if (n <= 0) {
+                    throw IllegalStateException("AudioTrack write failed ($n)")
                 }
-                var sumSq = 0.0; for (v in chunk) sumSq += v.toDouble()*v
-                onTtsLevel((kotlin.math.sqrt(sumSq/chunk.size).toFloat()*3.2f).coerceIn(0f,1f))
+                val prevOffset = writtenSamples
+                writtenSamples += n
+                if (first) {
+                    first = false
+                    onEvent(
+                        TtsEngineEvent.FirstAudioOutput(
+                            timeFromTapMs = (nanoTimeSource() - tapStartNanos) / 1_000_000.0,
+                            sampleRateHz = sampleRate,
+                        ),
+                    )
+                }
+                onTtsLevel(PcmPlaybackMath.computeChunkLevel(pcm16, prevOffset, n))
             }
-            // Drain: wait until speaker actually played written samples.
-            val deadline = System.currentTimeMillis() + (written * 1000L / sampleRate) + 3000L
-            while (!ttsCancelled.get() && track.playbackHeadPosition < written &&
-                   System.currentTimeMillis() < deadline) { Thread.sleep(20) }
-            if (ttsCancelled.get()) onEvent(TtsEngineEvent.Stopped())
-            else onEvent(TtsEngineEvent.Completed(written))
+
+            // Drain: wait until playbackHeadPosition reaches written frames before stop/release.
+            val estPlaybackMs = (writtenSamples.toLong() * 1000L) / sampleRate.toLong()
+            val deadline = System.currentTimeMillis() + estPlaybackMs + 3000L
+            while (!ttsCancelled.get() && track.playbackHeadPosition < writtenSamples && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            if (ttsCancelled.get()) {
+                onEvent(TtsEngineEvent.Stopped())
+            } else {
+                onEvent(
+                    TtsEngineEvent.Completed(
+                        totalSamples = writtenSamples,
+                        sampleRateHz = sampleRate,
+                        peak = pcmStats.peak,
+                        rms = pcmStats.rms,
+                    ),
+                )
+            }
         } catch (ce: CancellationException) {
-            onEvent(TtsEngineEvent.Stopped()); throw ce
+            onEvent(TtsEngineEvent.Stopped())
+            throw ce
         } catch (t: Throwable) {
             onEvent(TtsEngineEvent.Failed(t.message ?: t::class.java.simpleName))
         } finally {
-            onTtsLevel(0f); activeAudioTrack = null
-            runCatching { audioTrack?.stop() }; runCatching { audioTrack?.release() }
+            onTtsLevel(0f)
+            activeAudioTrack = null
+            runCatching { audioTrack?.stop() }
+            runCatching { audioTrack?.release() }
         }
     }
 
@@ -888,10 +1277,18 @@ internal class SherpaSpeechEngine(
 
     private fun resolveEspeakDataDir(root: File): File? {
         if (!root.isDirectory) return null
-        if (File(root, "phontab").isFile) return root
+        fun isValidDataDir(dir: File): Boolean {
+            val phontab = File(dir, "phontab")
+            val phondata = File(dir, "phondata")
+            val hasLangOrVoices = File(dir, "lang").isDirectory || File(dir, "voices").isDirectory
+            return phontab.isFile && phontab.length() > 0L &&
+                phondata.isFile && phondata.length() > 0L &&
+                hasLangOrVoices
+        }
+        if (isValidDataDir(root)) return root
         return root.walkTopDown()
             .maxDepth(3)
-            .firstOrNull { it.isDirectory && File(it, "phontab").isFile }
+            .firstOrNull { it.isDirectory && isValidDataDir(it) }
     }
 
     private fun findFile(root: File, predicate: (File) -> Boolean): File? {

@@ -25,12 +25,12 @@ static std::string join(const std::vector<T> &values, const std::string &delim) 
  * LLama resources: context, model, batch and sampler
  */
 constexpr int   N_THREADS_MIN           = 2;
-constexpr int   N_THREADS_MAX           = 4;
+constexpr int   N_THREADS_MAX           = 3;
 constexpr int   N_THREADS_HEADROOM      = 2;
 
-constexpr int   DEFAULT_CONTEXT_SIZE    = 8192;
+constexpr int   DEFAULT_CONTEXT_SIZE    = 2048;
 constexpr int   OVERFLOW_HEADROOM       = 4;
-constexpr int   BATCH_SIZE              = 512;
+constexpr int   BATCH_SIZE              = 256;
 constexpr float DEFAULT_SAMPLER_TEMP    = 0.3f;
 
 static llama_model                      * g_model;
@@ -113,12 +113,24 @@ static common_sampler *new_sampler(float temp) {
 extern "C"
 JNIEXPORT jint JNICALL
 Java_com_arm_aichat_internal_InferenceEngineImpl_prepare(JNIEnv * /*env*/, jobject /*unused*/) {
+    if (!g_model) {
+        LOGe("%s: model cannot be null", __func__);
+        return 1;
+    }
     auto *context = init_context(g_model);
     if (!context) { return 1; }
+    auto templates = common_chat_templates_init(g_model, "");
+    auto *sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    if (!sampler) {
+        LOGe("%s: sampler init failed", __func__);
+        templates.reset();
+        llama_free(context);
+        return 2;
+    }
     g_context = context;
     g_batch = common_batch(context);
-    g_chat_templates = common_chat_templates_init(g_model, "");
-    g_sampler = new_sampler(DEFAULT_SAMPLER_TEMP);
+    g_chat_templates = std::move(templates);
+    g_sampler = sampler;
     return 0;
 }
 
@@ -144,6 +156,11 @@ extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_arm_aichat_internal_InferenceEngineImpl_benchModel(JNIEnv *env, jobject /*unused*/, jint pp, jint tg,
                                                       jint pl, jint nr) {
+    if (!g_model) {
+        const auto *const err_msg = "No model loaded! Bench aborted.";
+        LOGe(err_msg);
+        return env->NewStringUTF(err_msg);
+    }
     auto *context = init_context(g_model, pp);
     if (!context) {
         const auto *const err_msg = "Fail to init_context! Bench aborted.";
@@ -321,24 +338,27 @@ static int decode_tokens_in_batches(
         const bool compute_last_logit = false) {
     // Process tokens in batches using the global batch
     LOGd("%s: Decode %d tokens starting at position %d", __func__, (int) tokens.size(), start_pos);
+    llama_pos cur_pos = start_pos;
     for (int i = 0; i < (int) tokens.size(); i += BATCH_SIZE) {
         const int cur_batch_size = std::min((int) tokens.size() - i, BATCH_SIZE);
         batch.clear();
         LOGv("%s: Preparing a batch size of %d starting at: %d", __func__, cur_batch_size, i);
 
         // Shift context if current batch cannot fit into the context
-        if (start_pos + i + cur_batch_size >= DEFAULT_CONTEXT_SIZE - OVERFLOW_HEADROOM) {
+        if (cur_pos + cur_batch_size >= DEFAULT_CONTEXT_SIZE - OVERFLOW_HEADROOM) {
             LOGw("%s: Current batch won't fit into context! Shifting...", __func__);
             shift_context();
+            cur_pos = current_position;
         }
 
         // Add tokens to the batch with proper positions
         for (int j = 0; j < cur_batch_size; j++) {
             const llama_token token_id = tokens[i + j];
-            const llama_pos position = start_pos + i + j;
+            const llama_pos position = cur_pos + j;
             const bool want_logit = compute_last_logit && (i + j == tokens.size() - 1);
             batch.add(token_id, position, 0, want_logit);
         }
+        cur_pos += cur_batch_size;
 
         // Decode this batch
         const int decode_result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -357,6 +377,10 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processSystemPrompt(
         jobject /*unused*/,
         jstring jsystem_prompt
 ) {
+    if (!g_model || !g_context || !g_sampler) {
+        LOGe("%s: model/context/sampler not initialized", __func__);
+        return 3;
+    }
     // Reset long-term & short-term states
     reset_long_term_states();
     reset_short_term_states();
@@ -407,6 +431,10 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
         jstring juser_prompt,
         jint n_predict
 ) {
+    if (!g_model || !g_context || !g_sampler) {
+        LOGe("%s: model/context/sampler not initialized", __func__);
+        return 3;
+    }
     // Reset short-term states
     reset_short_term_states();
 
@@ -444,8 +472,8 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
     }
 
     // Update position
-    current_position += user_prompt_size;
-    stop_generation_position = current_position + user_prompt_size + n_predict;
+    current_position += (int) user_tokens.size();
+    stop_generation_position = current_position + n_predict;
     return 0;
 }
 
@@ -489,6 +517,10 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
         JNIEnv *env,
         jobject /*unused*/
 ) {
+    if (!g_model || !g_context || !g_sampler) {
+        LOGe("%s: model/context/sampler not initialized", __func__);
+        return nullptr;
+    }
     // Infinite text generation via context shifting
     if (current_position >= DEFAULT_CONTEXT_SIZE - OVERFLOW_HEADROOM) {
         LOGw("%s: Context full! Shifting...", __func__);
@@ -550,12 +582,21 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_unload(JNIEnv * /*unused*/, job
     reset_long_term_states();
     reset_short_term_states();
 
-    // Free up resources
-    common_sampler_free(g_sampler);
+    // Free up resources and null pointers to prevent double-free / use-after-free
+    if (g_sampler) {
+        common_sampler_free(g_sampler);
+        g_sampler = nullptr;
+    }
     g_chat_templates.reset();
     g_batch = common_batch();
-    llama_free(g_context);
-    llama_model_free(g_model);
+    if (g_context) {
+        llama_free(g_context);
+        g_context = nullptr;
+    }
+    if (g_model) {
+        llama_model_free(g_model);
+        g_model = nullptr;
+    }
 }
 
 extern "C"

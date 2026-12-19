@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.os.StatFs
 import android.provider.OpenableColumns
+import com.hadi.jarvis.companion.core.CompletenessResult
+import com.hadi.jarvis.companion.core.ModelFileCompleteness
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
@@ -208,9 +210,16 @@ class ModelStorageManager(
 
     fun entryDir(id: String): File = File(modelsRoot, id)
 
-    fun inspectState(id: String): PersistedModelState {
+    fun inspectCompleteness(id: String, kind: String, expectedMinBytes: Long? = null): CompletenessResult {
+        return ModelFileCompleteness.check(entryDir(id), kind, expectedMinBytes)
+    }
+
+    fun inspectState(id: String, kind: String? = null): PersistedModelState {
         val dir = entryDir(id)
         if (!dir.isDirectory || !hasPayloadFiles(dir)) return PersistedModelState.NotDownloaded
+        if (kind != null && !ModelFileCompleteness.check(dir, kind).isComplete) {
+            return PersistedModelState.NotDownloaded
+        }
 
         val (sigSize, sigMtime) = ModelVerificationMarker.directorySignature(dir)
 
@@ -604,9 +613,16 @@ class ModelStorageManager(
     }
 
     private fun hasPayloadFiles(dir: File): Boolean {
-        // A lone generated keywords/tokens file is NOT a ready model.
+        // A lone generated keywords/tokens file or unextracted archive is NOT a ready model.
         val ignored = setOf(MARKER_VERIFIED, MARKER_UNVERIFIED, ".source_url", MARKER_ARCHIVE_SHA, "jarvis_keywords.txt", "tokens.txt")
-        return dir.listFiles()?.any { it.name !in ignored && !it.name.endsWith(".part") } == true
+        return dir.walkTopDown().maxDepth(3).any { f ->
+            f.isFile &&
+                f.length() > 0L &&
+                f.name !in ignored &&
+                !f.name.endsWith(".part") &&
+                !f.name.endsWith(".tar.bz2", ignoreCase = true) &&
+                !f.name.endsWith(".tbz2", ignoreCase = true)
+        }
     }
 
     private fun isBzip2Magic(file: File): Boolean {

@@ -1,5 +1,8 @@
 package com.hadi.jarvis.companion.speech
 
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.core.EngineOpResult
+import com.hadi.jarvis.companion.core.PcmAudioStats
 import java.io.File
 
 sealed class KwsEngineEvent {
@@ -42,7 +45,12 @@ sealed class VadSttEngineEvent {
 sealed class TtsEngineEvent {
     data class ModelLoaded(val coldLoad: Boolean, val loadTimeMs: Double) : TtsEngineEvent()
     data class FirstAudioOutput(val timeFromTapMs: Double, val sampleRateHz: Int) : TtsEngineEvent()
-    data class Completed(val totalSamples: Int) : TtsEngineEvent()
+    data class Completed(
+        val totalSamples: Int,
+        val sampleRateHz: Int = 22_050,
+        val peak: Float = 0f,
+        val rms: Float = 0f,
+    ) : TtsEngineEvent()
     data class Stopped(val reason: String? = null) : TtsEngineEvent()
     data class Failed(val reason: String) : TtsEngineEvent()
 }
@@ -77,4 +85,17 @@ internal interface SpeechSpikeEngine {
     fun isMicInUse(): Boolean
 
     fun releaseAll()
+
+    suspend fun playTestTone(freqHz: Float = 440f, durationMs: Int = 600): EngineOpResult<PcmAudioStats> =
+        EngineOpResult.Failed("Test tone not implemented")
+
+    suspend fun testSttLoadAndDecode(sttDir: File, vadDir: File? = null): EngineOpResult<String> =
+        EngineOpResult.Failed("STT self-test not implemented")
+
+    suspend fun testKwsLoad(kwsDir: File, threshold: Float = KwsEngineEvent.DEFAULT_KEYWORDS_THRESHOLD): EngineOpResult<String> =
+        EngineOpResult.Failed("KWS self-test not implemented")
+
+    fun residentEngines(): Set<EngineId> = emptySet()
+
+    fun releaseEngine(engineId: EngineId) {}
 }

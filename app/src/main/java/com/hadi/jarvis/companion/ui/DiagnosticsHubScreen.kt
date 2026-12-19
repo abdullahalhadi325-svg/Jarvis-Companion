@@ -18,21 +18,32 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hadi.jarvis.companion.R
+import com.hadi.jarvis.companion.core.EngineDiagnosticSnapshot
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.ui.theme.GlassBadge
 import com.hadi.jarvis.companion.ui.theme.GlassCard
 import com.hadi.jarvis.companion.ui.theme.GlassIconBadge
+import com.hadi.jarvis.companion.ui.theme.GlassPillButton
 import com.hadi.jarvis.companion.ui.theme.JarvisColors
 import com.hadi.jarvis.companion.ui.theme.JarvisSpacing
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class DiagnosticScreenId {
     SPEECH_SPIKE,
@@ -83,7 +94,21 @@ fun DiagnosticsHubScreen(
     onNavigateBack: () -> Unit,
     onOpenDiagnostic: (DiagnosticScreenId) -> Unit,
     modifier: Modifier = Modifier,
+    engineDiagnostics: EngineDiagnosticSnapshot = EngineDiagnosticSnapshot(),
+    testToneStatus: String? = null,
+    testToneRunning: Boolean = false,
+    engineActionStatus: String? = null,
+    onRefreshEngineDiagnostics: () -> Unit = {},
+    onPlayTestTone: () -> Unit = {},
+    onTestEngine: (EngineId) -> Unit = {},
+    onRetryQuarantined: (EngineId) -> Unit = {},
 ) {
+    LaunchedEffect(Unit) {
+        onRefreshEngineDiagnostics()
+    }
+
+    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -135,6 +160,170 @@ fun DiagnosticsHubScreen(
                 contentPadding = PaddingValues(vertical = JarvisSpacing.sm),
                 verticalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
             ) {
+                item(key = "engine_health_card") {
+                    GlassCard(
+                        accentBorder = engineDiagnostics.quarantined.isNotEmpty(),
+                        modifier = Modifier.testTag("diag_engine_health_card"),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Engine Health & Audio",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = JarvisColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Mic owner: ${engineDiagnostics.micOwner} · Resident: ${engineDiagnostics.residentSummary}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = JarvisColors.TextSecondary,
+                                )
+                            }
+                            GlassPillButton(
+                                label = "Refresh",
+                                onClick = onRefreshEngineDiagnostics,
+                                modifier = Modifier.testTag("diag_refresh_engine_button"),
+                            )
+                        }
+
+                        Text(
+                            text = "RAM: ${engineDiagnostics.freeRamMb}/${engineDiagnostics.totalRamMb} MB free · PSS: ${engineDiagnostics.processPssMb} MB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = JarvisColors.TextSecondary,
+                        )
+                        Text(
+                            text = "Last breadcrumb: ${engineDiagnostics.lastBreadcrumb}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = JarvisColors.TextMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        HorizontalDivider(color = JarvisColors.Outline)
+
+                        Text(
+                            text = engineDiagnostics.audioRoute.formatLine(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (engineDiagnostics.audioRoute.isMuted) {
+                                JarvisColors.StatusWarning
+                            } else {
+                                JarvisColors.TextSecondary
+                            },
+                            modifier = Modifier.testTag("diag_audio_route_text"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(JarvisSpacing.sm),
+                        ) {
+                            GlassPillButton(
+                                label = if (testToneRunning) "Playing…" else "Play test tone",
+                                accent = true,
+                                enabled = !testToneRunning,
+                                onClick = onPlayTestTone,
+                                modifier = Modifier.testTag("diag_play_test_tone_button"),
+                            )
+                            if (!testToneStatus.isNullOrBlank()) {
+                                Text(
+                                    text = testToneStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = JarvisColors.TextSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("diag_test_tone_status"),
+                                )
+                            }
+                        }
+
+                        engineDiagnostics.lastError?.let { err ->
+                            val stamp = timeFormat.format(Date(err.timestampMs))
+                            Text(
+                                text = "Last error [$stamp] ${err.engineId.name} (${err.action}): ${err.reason}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = JarvisColors.Error,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("diag_last_error_text"),
+                            )
+                        }
+
+                        if (!engineActionStatus.isNullOrBlank()) {
+                            Text(
+                                text = engineActionStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = JarvisColors.AccentGold,
+                                modifier = Modifier.testTag("diag_engine_action_status"),
+                            )
+                        }
+
+                        if (engineDiagnostics.engineRows.isNotEmpty()) {
+                            HorizontalDivider(color = JarvisColors.Outline)
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(JarvisSpacing.xs),
+                            ) {
+                                engineDiagnostics.engineRows.forEach { row ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = row.engineId.displayName,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = JarvisColors.TextPrimary,
+                                                )
+                                                GlassBadge(
+                                                    text = row.stateLabel,
+                                                    color = when {
+                                                        row.isQuarantined -> JarvisColors.StatusWarning
+                                                        row.isResident -> JarvisColors.StatusSafe
+                                                        else -> JarvisColors.TextMuted
+                                                    },
+                                                )
+                                            }
+                                            Text(
+                                                text = row.detail.ifBlank { row.activeModelId ?: "No active model" },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = JarvisColors.TextSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (row.isQuarantined) {
+                                            GlassPillButton(
+                                                label = "Retry",
+                                                accent = true,
+                                                onClick = { onRetryQuarantined(row.engineId) },
+                                                modifier = Modifier
+                                                    .padding(start = JarvisSpacing.xs)
+                                                    .testTag("diag_retry_${row.engineId.name.lowercase()}"),
+                                            )
+                                        } else {
+                                            GlassPillButton(
+                                                label = "Test",
+                                                onClick = { onTestEngine(row.engineId) },
+                                                modifier = Modifier
+                                                    .padding(start = JarvisSpacing.xs)
+                                                    .testTag("diag_test_${row.engineId.name.lowercase()}"),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 items(DiagnosticsHubCatalog.entries, key = { it.id.name }) { entry ->
                     val desc = when (entry.id) {
                         DiagnosticScreenId.SPEECH_SPIKE -> stringResource(R.string.diagnostics_desc_speech_spike)

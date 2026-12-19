@@ -386,6 +386,13 @@ class BrainModelManager(
             updateState(modelId, BrainModelState.Failed("Model file not found on disk"))
             return false
         }
+        if (entry.sizeBytes != null && file.length() < entry.sizeBytes) {
+            updateState(
+                modelId,
+                BrainModelState.Failed("Model file truncated (${file.length() / (1024 * 1024)} MB < ${entry.sizeBytes / (1024 * 1024)} MB) — re-download"),
+            )
+            return false
+        }
         val loaded = engineBridge.loadModel(modelId, file)
         if (loaded) {
             refreshStates()

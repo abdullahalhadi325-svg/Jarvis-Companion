@@ -1,11 +1,14 @@
 package com.hadi.jarvis.companion
 
+import android.app.ActivityManager
 import android.app.Application
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Handler
@@ -61,10 +64,25 @@ import com.hadi.jarvis.companion.controller.InMemoryJourneyLog
 import com.hadi.jarvis.companion.controller.JarvisEventBus
 import com.hadi.jarvis.companion.controller.JarvisState
 import com.hadi.jarvis.companion.core.ActionReceipt
+import com.hadi.jarvis.companion.core.AudioRouteInfo
+import com.hadi.jarvis.companion.core.CompletenessResult
 import com.hadi.jarvis.companion.core.ConfirmationMethod
+import com.hadi.jarvis.companion.core.CrashBreadcrumb
 import com.hadi.jarvis.companion.core.DenialReason
+import com.hadi.jarvis.companion.core.EngineDiagnosticSnapshot
+import com.hadi.jarvis.companion.core.EngineErrorRecord
+import com.hadi.jarvis.companion.core.EngineId
+import com.hadi.jarvis.companion.core.EngineOpResult
+import com.hadi.jarvis.companion.core.EngineRowDiagnosticUi
 import com.hadi.jarvis.companion.core.EventBus
+import com.hadi.jarvis.companion.core.FileCrashBreadcrumbStore
+import com.hadi.jarvis.companion.core.GlobalEngineLock
 import com.hadi.jarvis.companion.core.JarvisEvent
+import com.hadi.jarvis.companion.core.MemoryGuardDecision
+import com.hadi.jarvis.companion.core.MemoryGuardPolicy
+import com.hadi.jarvis.companion.core.ModelFileCompleteness
+import com.hadi.jarvis.companion.core.QuarantineEntry
+import com.hadi.jarvis.companion.core.ResidentEngineUsage
 import com.hadi.jarvis.companion.phone.AndroidPhoneServiceAdapter
 import com.hadi.jarvis.companion.tools.ToolExecutor
 import com.hadi.jarvis.companion.core.ReceiptOutcome
@@ -242,6 +260,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import com.hadi.jarvis.companion.ui.EngineHealthHost
+import com.hadi.jarvis.companion.ui.EngineHealthHostProvider
 
 class JarvisApplication :
     Application(),
@@ -257,7 +278,8 @@ class JarvisApplication :
     PermissionWizardHostProvider,
     ActivityLogHostProvider,
     Mp3ConsoleHostProvider,
-    JarvisHubHostProvider {
+    JarvisHubHostProvider,
+    EngineHealthHostProvider {
 
     override lateinit var speechSpikeHost: SpeechSpikeHost
         private set
@@ -296,6 +318,9 @@ class JarvisApplication :
         private set
 
     override lateinit var jarvisHubHost: JarvisHubHost
+        private set
+
+    override lateinit var engineHealthHost: EngineHealthHost
         private set
 
     override fun onCreate() {
@@ -356,6 +381,20 @@ class JarvisApplication :
         )
         wakeListeningController = listeningCtrl
 
+        val breadcrumbStore = FileCrashBreadcrumbStore(
+            breadcrumbFile = File(filesDir, "engine_breadcrumb.txt"),
+            quarantineFile = File(filesDir, "engine_quarantine.txt"),
+        )
+        val engineHost = JarvisEngineHost(
+            appContext = this,
+            storageManager = storageManager,
+            speechEngine = speechEngine,
+            breadcrumbStore = breadcrumbStore,
+            micOwnerProvider = { micArbiter.ownerKind.name },
+            measurementLog = measurementLog,
+        )
+        engineHealthHost = engineHost
+
         speechCoordinator = AppSpeechSpikeCoordinator(
             appContext = this,
             micArbiter = micArbiter,
@@ -378,6 +417,7 @@ class JarvisApplication :
                 stopPhase1TalkInsideArbiter("Speech Spike মাইক্রোফোন ব্যবহার করছে।")
             },
             activeModelPrefs = getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE),
+            engineHost = engineHost,
         )
         speechSpikeHost = speechCoordinator
 
@@ -577,10 +617,11 @@ class JarvisApplication :
             },
         )
 
-        // Final3: L0 no-match escalation is really wired (was null -> dead-end
-        // "বুঝতে পারিনি" for every unknown message). Path: local LLM
-        // (auto-load a downloaded brain model) -> online failover -> honest
-        // Bangla explanation bubble. Every message gets a visible reply.
+        engineHost.attachBrain(brainModelManager, llamaBridge, brainEntries)
+
+        // Serialized, preflighted, breadcrumb-guarded L0 no-match escalation.
+        // Path: L0 (already checked) -> SLM router -> local LLM (auto-load with
+        // memory guard & quarantine check) -> online failover -> honest Bangla bubble.
         val phase1L0Adapter = L0BusAdapter(
             engine = L0RuleEngine(
                 journeyLog = phase1JourneyLog,
@@ -597,14 +638,14 @@ class JarvisApplication :
                         )
                     }
                     try {
-                        // Sensitive fence first: OTP/PIN/password turns never
-                        // leave the phone, whatever the router says.
+                        // Sensitive fence first: OTP/PIN/password turns never leave the phone.
                         val sensitive = SensitivityScreen.screen(text).isSensitive
                         brainModelManager.refreshStates()
-                        fun readyKind(kind: String): Boolean = brainEntries.any { entry ->
+                        fun readyEntry(kind: String): ModelManifestEntry? = brainEntries.firstOrNull { entry ->
                             entry.kind == kind &&
                                 brainModelManager.modelStates.value[entry.id] is BrainModelState.Ready
                         }
+                        val llmEntry = readyEntry("local-llm")
                         val residentKind = llamaBridge.loadedModelId?.let { id ->
                             brainEntries.firstOrNull { it.id == id }?.kind
                         }
@@ -631,8 +672,8 @@ class JarvisApplication :
                                 speedNeeded = false,
                                 deviceTierLabel = profile?.tier?.displayName ?: "8GB",
                                 is4GbTier = profile?.tier == DeviceHardwareTier.TIER_4GB,
-                                slmReady = residentKind == "slm-router" && llamaBridge.isLoaded(),
-                                localLlmReady = readyKind("local-llm"),
+                                slmReady = residentKind == "slm-router" && llamaBridge.isLoaded() && !engineHost.isQuarantined(EngineId.SLM),
+                                localLlmReady = llmEntry != null && !engineHost.isQuarantined(EngineId.LLM),
                             ),
                         )
                         when (decision.path) {
@@ -652,39 +693,59 @@ class JarvisApplication :
                             }
                             else -> Unit
                         }
-                        // Local LLM for prose: prefer the local-llm model, never
-                        // the SLM router model as the speaking brain.
-                        if (decision.path != RouterPath.ONLINE) {
-                            if (residentKind != "local-llm" || !llamaBridge.isLoaded()) {
-                                val llmId = brainEntries.firstOrNull { entry ->
-                                    entry.kind == "local-llm" &&
-                                        brainModelManager.modelStates.value[entry.id] is BrainModelState.Ready
-                                }?.id
-                                if (llmId != null) brainModelManager.swapToModel(llmId)
-                            }
-                            if (llamaBridge.isLoaded() &&
-                                brainEntries.firstOrNull { it.id == llamaBridge.loadedModelId }?.kind == "local-llm"
-                            ) {
-                                val tierLabel = runCatching { deviceProfiler.profile().tier.displayName }
-                                    .getOrDefault("8GB")
-                                val result = localLlmEngine.generate(
-                                    turnId = tid,
-                                    segments = listOf(TaggedSegment(SegmentTag.USER, text)),
-                                    budget = LocalLlmBudgetPolicy.forTier(tierLabel),
-                                )
-                                if (result is LocalLlmResult.Answered && result.fullText.isNotBlank()) {
-                                    replyBn(result.fullText.trim())
-                                    return@launch
+
+                        var localFailureReason: String? = null
+                        if (decision.path != RouterPath.ONLINE && llmEntry != null) {
+                            if (engineHost.isQuarantined(EngineId.LLM, llmEntry.id)) {
+                                localFailureReason = "অফলাইন মডেল (${llmEntry.id}) গতবার ক্র্যাশ করেছিল — নিরাপদ মোডে বন্ধ রাখা হয়েছে। Models পাতায় Retry চাপুন।"
+                            } else {
+                                val op = engineHost.loadAndGenerateBrain(
+                                    modelId = llmEntry.id,
+                                    engineId = EngineId.LLM,
+                                    promptLabel = "question",
+                                    timeoutMs = 45_000L,
+                                    onLoadingNotice = {
+                                        engineHost.setStatusNotice("Model loading…")
+                                    },
+                                ) {
+                                    val tierLabel = runCatching { deviceProfiler.profile().tier.displayName }
+                                        .getOrDefault("8GB")
+                                    val result = localLlmEngine.generate(
+                                        turnId = tid,
+                                        segments = listOf(TaggedSegment(SegmentTag.USER, text)),
+                                        budget = LocalLlmBudgetPolicy.forTier(tierLabel),
+                                    )
+                                    when (result) {
+                                        is LocalLlmResult.Answered -> {
+                                            if (result.fullText.isNotBlank()) EngineOpResult.Success(result.fullText.trim())
+                                            else EngineOpResult.Failed("মডেল খালি উত্তর দিয়েছে।")
+                                        }
+                                        is LocalLlmResult.Failed -> EngineOpResult.Failed(result.reasonBn.ifBlank { "উত্তর তৈরি ব্যর্থ হয়েছে।" })
+                                        is LocalLlmResult.Cancelled -> EngineOpResult.Refused("উত্তর বাতিল করা হয়েছে।")
+                                        else -> EngineOpResult.Failed("স্থানীয় মডেল এখন প্রস্তুত নয়।")
+                                    }
+                                }
+                                engineHost.setStatusNotice(null)
+                                when (op) {
+                                    is EngineOpResult.Success -> {
+                                        replyBn(op.value)
+                                        return@launch
+                                    }
+                                    is EngineOpResult.Failed -> localFailureReason = op.reason
+                                    is EngineOpResult.Refused -> localFailureReason = op.reason
                                 }
                             }
                         }
+
                         if (sensitive) {
                             replyBn(
-                                "এটা সংবেদনশীল তথ্য — অনলাইনে পাঠাব না। অফলাইন মডেল (Qwen3 1.7B) " +
+                                (localFailureReason?.let { "$it " } ?: "") +
+                                    "এটা সংবেদনশীল তথ্য — অনলাইনে পাঠাব না। অফলাইন মডেল (Qwen3 1.7B) " +
                                     "Models পাতা থেকে ডাউনলোড করে Use চাপুন, তারপর আবার বলুন।",
                             )
                             return@launch
                         }
+
                         // Online failover (Gemini -> OpenRouter -> Groq inside driver).
                         onlineTurnRef.set(turnId)
                         val online = try {
@@ -708,15 +769,18 @@ class JarvisApplication :
                             replyBn(online.fullText.trim(), ProposalSource.ONLINE)
                             return@launch
                         }
-                        val reason = (online as? OnlineTurnResult.Failed)?.reasonBn
+                        val onlineReason = (online as? OnlineTurnResult.Failed)?.reasonBn
+                        val combinedReason = listOfNotNull(localFailureReason, onlineReason).joinToString(" ").trim()
                         replyBn(
                             "দুঃখিত, এখন উত্তর দিতে পারছি না। " +
-                                (reason?.let { "$it " } ?: "") +
+                                (if (combinedReason.isNotEmpty()) "$combinedReason " else "") +
                                 "Models পাতা থেকে অফলাইন মডেল ডাউনলোড করে Use চাপুন, অথবা অনলাইন চাবি যোগ করুন — তারপর আবার জিজ্ঞেস করুন।",
                         )
                     } catch (ce: CancellationException) {
+                        engineHost.setStatusNotice(null)
                         throw ce
                     } catch (t: Throwable) {
+                        engineHost.setStatusNotice(null)
                         replyBn("দুঃখিত, উত্তর তৈরি করতে গিয়ে সমস্যা হয়েছে: ${t.message ?: t::class.java.simpleName}। আবার চেষ্টা করুন।")
                     }
                 }
@@ -729,6 +793,8 @@ class JarvisApplication :
             entries = brainEntries,
             manager = brainModelManager,
             deviceProfiler = deviceProfiler,
+            engineHost = engineHost,
+            llamaBridge = llamaBridge,
         )
         onlineBrainHost = AppOnlineBrainHost(
             scope = phase1Scope,
@@ -783,6 +849,7 @@ class JarvisApplication :
             listeningController = listeningCtrl,
             stopSpikeMic = { speechCoordinator.stopSpikeMicInsideArbiter("Voice loop Talk") },
             orbController = orbController,
+            engineHost = engineHost,
         )
         voiceLoop.attachToBus()
         voiceLevelSink.set { level ->
@@ -970,6 +1037,527 @@ private class AppMicArbiter {
 
 }
 
+/**
+ * Single serialized owner of all native engines (Sherpa KWS/VAD/STT/TTS and
+ * llama SLM/LLM). Enforces:
+ * - one GlobalEngineLock with bounded waits (no concurrent native calls)
+ * - crash breadcrumb persistence before every native call + safe-mode quarantine
+ * - ActivityManager memory guard with LRU idle-engine eviction
+ * - honest typed EngineOpResult<T> returns and diagnostic snapshot updates
+ */
+private class JarvisEngineHost(
+    private val appContext: Context,
+    private val storageManager: ModelStorageManager,
+    private val speechEngine: SpeechSpikeEngine,
+    private val breadcrumbStore: FileCrashBreadcrumbStore,
+    private val micOwnerProvider: () -> String,
+    private val measurementLog: MeasurementLog,
+) : EngineHealthHost {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val engineLock = GlobalEngineLock(defaultTimeoutMs = 20_000L)
+    private val lastUsedMap = java.util.concurrent.ConcurrentHashMap<EngineId, Long>()
+    private val runStateMap = java.util.concurrent.ConcurrentHashMap<EngineId, String>()
+    private val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+
+    @Volatile private var brainManager: BrainModelManager? = null
+    @Volatile private var llamaBridge: RealLlamaEngineBridge? = null
+    @Volatile private var brainEntries: List<ModelManifestEntry> = emptyList()
+
+    private val _quarantined = MutableStateFlow<List<QuarantineEntry>>(emptyList())
+    private val _lastError = MutableStateFlow<EngineErrorRecord?>(null)
+    private val _lastStaleBreadcrumb = MutableStateFlow<CrashBreadcrumb?>(null)
+    private val _noticeDismissed = MutableStateFlow(false)
+
+    private val _diagnostics = MutableStateFlow(EngineDiagnosticSnapshot())
+    override val diagnostics: StateFlow<EngineDiagnosticSnapshot> = _diagnostics.asStateFlow()
+
+    private val _statusNotice = MutableStateFlow<String?>(null)
+    override val statusNotice: StateFlow<String?> = _statusNotice.asStateFlow()
+
+    private val _testToneStatus = MutableStateFlow<String?>(null)
+    override val testToneStatus: StateFlow<String?> = _testToneStatus.asStateFlow()
+
+    private val _testToneRunning = MutableStateFlow(false)
+    override val testToneRunning: StateFlow<Boolean> = _testToneRunning.asStateFlow()
+
+    private val _engineActionStatus = MutableStateFlow<String?>(null)
+    override val engineActionStatus: StateFlow<String?> = _engineActionStatus.asStateFlow()
+
+    init {
+        val persisted = breadcrumbStore.loadQuarantine().toMutableList()
+        val stale = breadcrumbStore.consumeStaleOnStartup()
+        if (stale != null) {
+            _lastStaleBreadcrumb.value = stale
+            val entry = QuarantineEntry(
+                engineId = stale.engineId,
+                modelId = stale.modelId,
+                reason = "Last time, ${stale.engineId.displayName} (${stale.action}) crashed the app — paused until you tap Retry.",
+                crashedAtEpochMs = stale.startedAtEpochMs,
+            )
+            persisted.removeAll { it.engineId == stale.engineId && it.modelId == stale.modelId }
+            persisted.add(0, entry)
+            breadcrumbStore.saveQuarantine(persisted)
+            measurementLog.log("SAFE_MODE", "Quarantined ${stale.engineId.name}/${stale.modelId ?: "-"} from stale breadcrumb (${stale.action})")
+        }
+        _quarantined.value = persisted
+        refreshDiagnostics()
+    }
+
+    fun attachBrain(
+        manager: BrainModelManager,
+        bridge: RealLlamaEngineBridge,
+        entries: List<ModelManifestEntry>,
+    ) {
+        brainManager = manager
+        llamaBridge = bridge
+        brainEntries = entries
+        refreshDiagnostics()
+    }
+
+    fun setStatusNotice(notice: String?) {
+        _statusNotice.value = notice
+    }
+
+    fun isQuarantined(engineId: EngineId, modelId: String? = null): Boolean {
+        return _quarantined.value.any { entry ->
+            entry.engineId == engineId && (modelId == null || entry.modelId == null || entry.modelId == modelId)
+        }
+    }
+
+    fun quarantineReason(engineId: EngineId, modelId: String? = null): String? {
+        return _quarantined.value.firstOrNull { entry ->
+            entry.engineId == engineId && (modelId == null || entry.modelId == null || entry.modelId == modelId)
+        }?.reason
+    }
+
+    fun recordError(engineId: EngineId, action: String, modelId: String?, reason: String) {
+        val rec = EngineErrorRecord(
+            engineId = engineId,
+            action = action,
+            modelId = modelId,
+            reason = reason,
+            timestampMs = System.currentTimeMillis(),
+        )
+        _lastError.value = rec
+        runStateMap[engineId] = "Failed: ${reason.take(48)}"
+        measurementLog.log("ENGINE_ERR", "${engineId.name}/$action: $reason")
+        refreshDiagnostics()
+    }
+
+    private fun availableRamBytes(): Long = runCatching {
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(info)
+        info.availMem
+    }.getOrDefault(4L * MemoryGuardPolicy.MB * 1024L)
+
+    private fun totalRamBytes(): Long = runCatching {
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(info)
+        info.totalMem
+    }.getOrDefault(0L)
+
+    private fun queryAudioRouteInfo(): AudioRouteInfo = runCatching {
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return AudioRouteInfo()
+        val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val ringer = when (am.ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "Silent"
+            AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+            AudioManager.RINGER_MODE_NORMAL -> "Normal"
+            else -> "Unknown"
+        }
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val deviceNames = outputs.mapNotNull { dev ->
+            when (dev.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth (${dev.productName})"
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired Headset"
+                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB Audio"
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker"
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Earpiece"
+                else -> null
+            }
+        }.distinct()
+        AudioRouteInfo(
+            mediaVolume = vol,
+            mediaMaxVolume = maxVol,
+            ringerMode = ringer,
+            outputDeviceSummary = deviceNames.firstOrNull() ?: "Default",
+        )
+    }.getOrDefault(AudioRouteInfo())
+
+    private fun currentResidentUsages(): List<ResidentEngineUsage> {
+        val list = mutableListOf<ResidentEngineUsage>()
+        val sherpaSet = speechEngine.residentEngines()
+        if (EngineId.KWS in sherpaSet) {
+            list += ResidentEngineUsage(EngineId.KWS, MemoryGuardPolicy.SHERPA_KWS_EST_BYTES, lastUsedMap[EngineId.KWS] ?: 0L, speechEngine.isMicInUse())
+        }
+        if (EngineId.VAD in sherpaSet) {
+            list += ResidentEngineUsage(EngineId.VAD, MemoryGuardPolicy.SHERPA_VAD_EST_BYTES, lastUsedMap[EngineId.VAD] ?: 0L, speechEngine.isMicInUse())
+        }
+        if (EngineId.STT in sherpaSet) {
+            list += ResidentEngineUsage(EngineId.STT, MemoryGuardPolicy.SHERPA_STT_EST_BYTES, lastUsedMap[EngineId.STT] ?: 0L, speechEngine.isMicInUse())
+        }
+        if (EngineId.TTS in sherpaSet) {
+            list += ResidentEngineUsage(EngineId.TTS, MemoryGuardPolicy.SHERPA_TTS_EST_BYTES, lastUsedMap[EngineId.TTS] ?: 0L, false)
+        }
+        val bridge = llamaBridge
+        val loadedId = bridge?.loadedModelId
+        if (loadedId != null && bridge.isLoaded()) {
+            val entry = brainEntries.firstOrNull { it.id == loadedId }
+            val eid = if (entry?.kind == "slm-router") EngineId.SLM else EngineId.LLM
+            val est = MemoryGuardPolicy.estimateLlamaWorkingSetBytes(entry?.sizeBytes ?: (430L * MemoryGuardPolicy.MB))
+            list += ResidentEngineUsage(eid, est, lastUsedMap[eid] ?: 0L, bridge.state.value is LlamaBridgeState.Generating)
+        }
+        return list
+    }
+
+    private fun ensureMemoryHeadroom(targetEngine: EngineId, requiredBytes: Long): MemoryGuardDecision {
+        val avail = availableRamBytes()
+        val resident = currentResidentUsages()
+        val evictions = MemoryGuardPolicy.selectEvictionsForHeadroom(targetEngine, requiredBytes, avail, resident)
+        for (evictId in evictions) {
+            measurementLog.log("MEM_GUARD", "Evicting idle ${evictId.name} to make room for ${targetEngine.name}")
+            if (evictId == EngineId.SLM || evictId == EngineId.LLM) {
+                brainManager?.unloadModel()
+            } else {
+                speechEngine.releaseEngine(evictId)
+            }
+        }
+        return MemoryGuardPolicy.evaluate(
+            targetEngine = targetEngine,
+            targetRequiredBytes = requiredBytes,
+            availableRamBytes = availableRamBytes(),
+            resident = currentResidentUsages(),
+        )
+    }
+
+    suspend fun <T> runSerialized(
+        engineId: EngineId,
+        action: String,
+        modelId: String? = null,
+        requiredBytes: Long = 0L,
+        checkQuarantine: Boolean = true,
+        timeoutMs: Long = 25_000L,
+        block: suspend () -> EngineOpResult<T>,
+    ): EngineOpResult<T> {
+        if (checkQuarantine && isQuarantined(engineId, modelId)) {
+            val msg = quarantineReason(engineId, modelId)
+                ?: "${engineId.displayName} is paused after a previous crash. Tap Retry to re-enable."
+            return EngineOpResult.Refused(msg)
+        }
+        return engineLock.withLockTimeout(owner = "${engineId.name}:$action", timeoutMs = timeoutMs) {
+            if (requiredBytes > 0L) {
+                val mem = ensureMemoryHeadroom(engineId, requiredBytes)
+                if (mem is MemoryGuardDecision.Refuse) {
+                    recordError(engineId, action, modelId, mem.reasonEn)
+                    return@withLockTimeout EngineOpResult.Refused(mem.reasonEn)
+                }
+            }
+            val crumb = CrashBreadcrumb(engineId, action, modelId, System.currentTimeMillis())
+            breadcrumbStore.persistBefore(crumb)
+            runStateMap[engineId] = "Running ($action)"
+            refreshDiagnostics()
+            try {
+                val result = block()
+                lastUsedMap[engineId] = System.currentTimeMillis()
+                when (result) {
+                    is EngineOpResult.Success -> runStateMap[engineId] = "OK"
+                    is EngineOpResult.Failed -> recordError(engineId, action, modelId, result.reason)
+                    is EngineOpResult.Refused -> runStateMap[engineId] = "Paused: ${result.reason.take(40)}"
+                }
+                result
+            } catch (ce: CancellationException) {
+                runStateMap[engineId] = "Cancelled"
+                throw ce
+            } catch (t: Throwable) {
+                val reason = t.message ?: t::class.java.simpleName
+                recordError(engineId, action, modelId, reason)
+                EngineOpResult.Failed(reason)
+            } finally {
+                breadcrumbStore.clearAfter()
+                refreshDiagnostics()
+            }
+        }
+    }
+
+    suspend fun <T> loadAndGenerateBrain(
+        modelId: String,
+        engineId: EngineId,
+        promptLabel: String,
+        timeoutMs: Long = 45_000L,
+        onLoadingNotice: (() -> Unit)? = null,
+        generateBlock: suspend () -> EngineOpResult<T>,
+    ): EngineOpResult<T> {
+        val manager = brainManager ?: return EngineOpResult.Failed("Brain manager not initialized")
+        val bridge = llamaBridge ?: return EngineOpResult.Failed("Llama bridge not initialized")
+        val entry = brainEntries.firstOrNull { it.id == modelId }
+            ?: return EngineOpResult.Failed("Brain model not found in catalog: $modelId")
+        val reqBytes = MemoryGuardPolicy.estimateLlamaWorkingSetBytes(entry.sizeBytes ?: (450L * MemoryGuardPolicy.MB))
+
+        return runSerialized(
+            engineId = engineId,
+            action = "load+$promptLabel",
+            modelId = modelId,
+            requiredBytes = reqBytes,
+            timeoutMs = timeoutMs + 15_000L,
+        ) {
+            if (bridge.loadedModelId != modelId || !bridge.isLoaded()) {
+                onLoadingNotice?.invoke()
+                val ok = manager.swapToModel(modelId)
+                if (!ok) {
+                    val err = manager.getLastLoadFailureReason(modelId) ?: "Native load failed"
+                    return@runSerialized EngineOpResult.Failed(err)
+                }
+            }
+            val timed = withTimeoutOrNull(timeoutMs) {
+                generateBlock()
+            }
+            if (timed == null) {
+                runCatching { bridge.cancelGeneration() }
+                EngineOpResult.Failed("Generation timed out after ${timeoutMs / 1000L}s — try a shorter question or smaller model.")
+            } else {
+                timed
+            }
+        }
+    }
+
+    suspend fun unloadBrainSafely(): EngineOpResult<Unit> = runSerialized(
+        engineId = EngineId.LLM,
+        action = "unload",
+        checkQuarantine = false,
+        timeoutMs = 10_000L,
+    ) {
+        brainManager?.unloadModel()
+        EngineOpResult.Success(Unit)
+    }
+
+    suspend fun loadBrainSafely(modelId: String): EngineOpResult<Boolean> {
+        val manager = brainManager ?: return EngineOpResult.Failed("Brain manager not initialized")
+        val entry = brainEntries.firstOrNull { it.id == modelId }
+            ?: return EngineOpResult.Failed("Model not found: $modelId")
+        val eid = if (entry.kind == "slm-router") EngineId.SLM else EngineId.LLM
+        val reqBytes = MemoryGuardPolicy.estimateLlamaWorkingSetBytes(entry.sizeBytes ?: (450L * MemoryGuardPolicy.MB))
+        return runSerialized(
+            engineId = eid,
+            action = "load",
+            modelId = modelId,
+            requiredBytes = reqBytes,
+            timeoutMs = 40_000L,
+        ) {
+            val loaded = manager.swapToModel(modelId)
+            if (loaded) EngineOpResult.Success(true)
+            else EngineOpResult.Failed(manager.getLastLoadFailureReason(modelId) ?: "Native load failed")
+        }
+    }
+
+    suspend fun testBrainSafely(modelId: String): EngineOpResult<String> {
+        val manager = brainManager ?: return EngineOpResult.Failed("Brain manager not initialized")
+        val bridge = llamaBridge ?: return EngineOpResult.Failed("Llama bridge not initialized")
+        val entry = brainEntries.firstOrNull { it.id == modelId }
+            ?: return EngineOpResult.Failed("Model not found: $modelId")
+        val eid = if (entry.kind == "slm-router") EngineId.SLM else EngineId.LLM
+        val verified = manager.verifyModel(modelId, forceRehash = true) is BrainModelState.Ready
+        if (!verified) {
+            return EngineOpResult.Failed(manager.getLastLoadFailureReason(modelId) ?: "Verify failed — see row error")
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        return loadAndGenerateBrain(
+            modelId = modelId,
+            engineId = eid,
+            promptLabel = "self_test",
+            timeoutMs = 20_000L,
+        ) {
+            val loadMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+            val tGen = SystemClock.elapsedRealtime()
+            val sb = StringBuilder()
+            runCatching {
+                bridge.generate("Say OK in one short word.", predictLength = 16).collect { tok ->
+                    if (sb.length < 120) sb.append(tok)
+                }
+            }.onFailure { err ->
+                return@loadAndGenerateBrain EngineOpResult.Failed(
+                    "Loaded in ${loadMs} ms, generate failed: ${err.message ?: err::class.java.simpleName}",
+                )
+            }
+            val genMs = (SystemClock.elapsedRealtime() - tGen).coerceAtLeast(0L)
+            val sample = sb.toString().trim().replace('\n', ' ').take(48).ifBlank { "(empty output)" }
+            EngineOpResult.Success("Passed · load ${loadMs}ms · gen ${genMs}ms · \"$sample\"")
+        }
+    }
+
+    override fun refreshDiagnostics() {
+        val residentSherpa = speechEngine.residentEngines()
+        val loadedBrainId = llamaBridge?.loadedModelId?.takeIf { llamaBridge?.isLoaded() == true }
+        val loadedBrainKind = loadedBrainId?.let { id -> brainEntries.firstOrNull { it.id == id }?.kind }
+
+        fun rowFor(eid: EngineId, activeKey: String, fallbackModel: String?): EngineRowDiagnosticUi {
+            val q = _quarantined.value.firstOrNull { it.engineId == eid }
+            val isRes = when (eid) {
+                EngineId.SLM -> loadedBrainKind == "slm-router"
+                EngineId.LLM -> loadedBrainKind == "local-llm"
+                else -> eid in residentSherpa
+            }
+            val activeModel = prefs.getString(activeKey, fallbackModel)
+            val stateLabel = when {
+                q != null -> "Quarantined"
+                isRes -> "Loaded now"
+                runStateMap[eid] != null -> runStateMap[eid]!!
+                else -> "Active (lazy load)"
+            }
+            val detail = q?.reason ?: run {
+                when (eid) {
+                    EngineId.AUDIO_TEST -> queryAudioRouteInfo().formatLine()
+                    EngineId.SLM -> loadedBrainId?.takeIf { loadedBrainKind == "slm-router" }?.let { "Resident: $it" } ?: "Not loaded"
+                    EngineId.LLM -> loadedBrainId?.takeIf { loadedBrainKind == "local-llm" }?.let { "Resident: $it" } ?: "Not loaded"
+                    else -> if (isRes) "Resident in RAM" else "Not loaded in RAM"
+                }
+            }
+            return EngineRowDiagnosticUi(
+                engineId = eid,
+                stateLabel = stateLabel,
+                activeModelId = activeModel,
+                isResident = isRes,
+                isQuarantined = q != null,
+                detail = detail,
+            )
+        }
+
+        val rows = listOf(
+            rowFor(EngineId.KWS, "active_model_kws", "kws-gigaspeech"),
+            rowFor(EngineId.VAD, "active_model_vad", "vad-silero"),
+            rowFor(EngineId.STT, "active_model_stt", "stt-bn-zipformer"),
+            rowFor(EngineId.TTS, "active_model_tts", "tts-bn-piper"),
+            rowFor(EngineId.SLM, "active_model_slm-router", "qwen3-0.6b-q4_0"),
+            rowFor(EngineId.LLM, "active_model_local-llm", "qwen3-1.7b-q4_k_m"),
+        )
+        val residentNames = rows.filter { it.isResident }.map { it.engineId.name }
+        val availMb = availableRamBytes() / MemoryGuardPolicy.MB
+        val totalMb = totalRamBytes() / MemoryGuardPolicy.MB
+        val pssMb = android.os.Debug.getPss() / 1024L
+        val crumbText = _lastStaleBreadcrumb.value?.let {
+            "${it.engineId.name} · ${it.action} (${it.modelId ?: "n/a"})"
+        } ?: breadcrumbStore.peek()?.let {
+            "In-flight: ${it.engineId.name} · ${it.action}"
+        } ?: "None (clean)"
+
+        _diagnostics.value = EngineDiagnosticSnapshot(
+            engineRows = rows,
+            micOwner = micOwnerProvider(),
+            residentSummary = if (residentNames.isEmpty()) "None loaded" else residentNames.joinToString(", "),
+            freeRamMb = availMb,
+            totalRamMb = totalMb,
+            processPssMb = pssMb,
+            lastBreadcrumb = crumbText,
+            lastError = _lastError.value,
+            quarantined = _quarantined.value,
+            audioRoute = queryAudioRouteInfo(),
+            safeModeNoticeDismissed = _noticeDismissed.value,
+        )
+    }
+
+    override fun dismissSafeModeNotice() {
+        _noticeDismissed.value = true
+        refreshDiagnostics()
+    }
+
+    override fun retryQuarantinedEngine(engineId: EngineId) {
+        val next = _quarantined.value.filterNot { it.engineId == engineId }
+        _quarantined.value = next
+        breadcrumbStore.saveQuarantine(next)
+        _noticeDismissed.value = false
+        runStateMap[engineId] = "Ready (retry enabled)"
+        measurementLog.log("SAFE_MODE", "Cleared quarantine for ${engineId.name} by owner Retry tap")
+        refreshDiagnostics()
+    }
+
+    override fun playTestTone() {
+        if (_testToneRunning.value) return
+        _testToneRunning.value = true
+        _testToneStatus.value = "Playing 440 Hz test tone…"
+        scope.launch {
+            try {
+                val res = runSerialized(
+                    engineId = EngineId.AUDIO_TEST,
+                    action = "sine_tone",
+                    checkQuarantine = false,
+                    timeoutMs = 10_000L,
+                ) {
+                    speechEngine.playTestTone(freqHz = 440f, durationMs = 600)
+                }
+                _testToneStatus.value = when (res) {
+                    is EngineOpResult.Success -> {
+                        val s = res.value
+                        "Played ${s.sampleCount} samples @ ${s.sampleRateHz} Hz (peak=${String.format(Locale.US, "%.2f", s.peak)}, rms=${String.format(Locale.US, "%.2f", s.rms)})"
+                    }
+                    is EngineOpResult.Failed -> "Failed: ${res.reason}"
+                    is EngineOpResult.Refused -> "Refused: ${res.reason}"
+                }
+            } finally {
+                _testToneRunning.value = false
+                refreshDiagnostics()
+            }
+        }
+    }
+
+    override fun runEngineSelfTest(engineId: EngineId) {
+        _engineActionStatus.value = "Testing ${engineId.displayName}…"
+        scope.launch {
+            val res: EngineOpResult<String> = when (engineId) {
+                EngineId.KWS -> runSerialized(EngineId.KWS, "diag_test", "kws-gigaspeech", MemoryGuardPolicy.SHERPA_KWS_EST_BYTES) {
+                    val dir = storageManager.entryDir(prefs.getString("active_model_kws", "kws-gigaspeech") ?: "kws-gigaspeech")
+                    speechEngine.testKwsLoad(dir, prefs.getFloat("kws_threshold", 0.25f))
+                }
+                EngineId.VAD -> {
+                    val id = prefs.getString("active_model_vad", "vad-silero") ?: "vad-silero"
+                    when (val c = storageManager.inspectCompleteness(id, "vad")) {
+                        is CompletenessResult.Complete -> EngineOpResult.Success("VAD files complete (${c.files.size} file(s))")
+                        is CompletenessResult.Incomplete -> EngineOpResult.Failed(c.reason)
+                    }
+                }
+                EngineId.STT -> runSerialized(EngineId.STT, "diag_test", "stt-bn-zipformer", MemoryGuardPolicy.SHERPA_STT_EST_BYTES) {
+                    val sttDir = storageManager.entryDir(prefs.getString("active_model_stt", "stt-bn-zipformer") ?: "stt-bn-zipformer")
+                    val vadDir = storageManager.entryDir(prefs.getString("active_model_vad", "vad-silero") ?: "vad-silero")
+                    speechEngine.testSttLoadAndDecode(sttDir, vadDir)
+                }
+                EngineId.TTS -> runSerialized(EngineId.TTS, "diag_test", "tts-bn-piper", MemoryGuardPolicy.SHERPA_TTS_EST_BYTES, timeoutMs = 25_000L) {
+                    val ttsDir = storageManager.entryDir(prefs.getString("active_model_tts", "tts-bn-piper") ?: "tts-bn-piper")
+                    val espDir = storageManager.entryDir(prefs.getString("active_model_tts-data", "tts-espeak-data") ?: "tts-espeak-data")
+                    val done = CompletableDeferred<EngineOpResult<String>>()
+                    speechEngine.speakTts(ttsDir, espDir, "আসসালামু আলাইকুম, আমি জার্ভিস।") { ev ->
+                        when (ev) {
+                            is TtsEngineEvent.Completed -> done.complete(
+                                EngineOpResult.Success(
+                                    "Audible OK: ${ev.totalSamples} samples @ ${ev.sampleRateHz} Hz (peak=${String.format(Locale.US, "%.2f", ev.peak)}, rms=${String.format(Locale.US, "%.2f", ev.rms)})",
+                                ),
+                            )
+                            is TtsEngineEvent.Failed -> done.complete(EngineOpResult.Failed(ev.reason))
+                            is TtsEngineEvent.Stopped -> done.complete(EngineOpResult.Refused("Stopped"))
+                            else -> Unit
+                        }
+                    }
+                    withTimeoutOrNull(20_000L) { done.await() } ?: EngineOpResult.Failed("TTS self-test timed out")
+                }
+                EngineId.SLM -> testBrainSafely(prefs.getString("active_model_slm-router", "qwen3-0.6b-q4_0") ?: "qwen3-0.6b-q4_0")
+                EngineId.LLM -> testBrainSafely(prefs.getString("active_model_local-llm", "qwen3-1.7b-q4_k_m") ?: "qwen3-1.7b-q4_k_m")
+                EngineId.AUDIO_TEST -> {
+                    playTestTone()
+                    return@launch
+                }
+            }
+            _engineActionStatus.value = when (res) {
+                is EngineOpResult.Success -> "${engineId.displayName}: ${res.value}"
+                is EngineOpResult.Failed -> "${engineId.displayName} FAILED: ${res.reason}"
+                is EngineOpResult.Refused -> "${engineId.displayName} paused: ${res.reason}"
+            }
+            refreshDiagnostics()
+        }
+    }
+}
+
 private class ArbitratedAudioFrameSource(
     private val delegate: AudioFrameSource,
     private val micArbiter: AppMicArbiter,
@@ -1056,6 +1644,7 @@ private class AppSpeechSpikeCoordinator(
     private val stopWakeForTakeoverInsideQueue: suspend () -> Unit,
     private val stopPhase1TalkInsideQueue: (String) -> Unit,
     private val activeModelPrefs: android.content.SharedPreferences? = null,
+    private val engineHost: JarvisEngineHost? = null,
 ) : SpeechSpikeHost {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1300,10 +1889,17 @@ private class AppSpeechSpikeCoordinator(
         }
     }
 
-    // Final3: Test = real verify (hash) + state update; TTS also speaks.
+    // Serialized real self-test per model kind (completeness + hash + native load/decode/speak).
     override fun testModel(id: String) {
         val entry = manifestEntries.firstOrNull { it.id == id } ?: return
         if (transferJobs[id]?.isActive == true) return
+        val engineId = when (entry.kind) {
+            "kws" -> EngineId.KWS
+            "vad" -> EngineId.VAD
+            "stt" -> EngineId.STT
+            "tts", "tts-data" -> EngineId.TTS
+            else -> EngineId.TTS
+        }
         transferJobs[id] = scope.launch {
             updateModelStatus(id, SpikeModelStatus.Verifying)
             val result = storageManager.verifyModel(
@@ -1313,12 +1909,120 @@ private class AppSpeechSpikeCoordinator(
                 onPhase = { phase -> updateModelStatus(id, phase.toUiStatus()) },
             )
             handleAcquisitionResult(entry, "test", result)
-            val ok = result is ModelAcquisitionResult.ReadyVerified ||
+            val verifyOk = result is ModelAcquisitionResult.ReadyVerified ||
                 result is ModelAcquisitionResult.ReadyUnverified
-            measurementLog.log("MODEL_TEST", "${entry.id}: test ${if (ok) "passed (verified on disk)" else "failed"}")
-            if (ok && entry.id == "tts-bn-piper") {
-                speakTts()
+            if (!verifyOk) {
+                val reason = (result as? ModelAcquisitionResult.Failed)?.reason ?: "Verification failed"
+                setModelTestNote(id, passed = false, note = reason)
+                return@launch
             }
+
+            // Completeness preflight BEFORE touching any native code.
+            when (val complete = storageManager.inspectCompleteness(entry.id, entry.kind)) {
+                is CompletenessResult.Incomplete -> {
+                    measurementLog.log("MODEL_TEST", "${entry.id}: incomplete — ${complete.reason}")
+                    setModelTestNote(id, passed = false, note = complete.reason)
+                    return@launch
+                }
+                is CompletenessResult.Complete -> Unit
+            }
+
+            val host = engineHost
+            if (host == null) {
+                setModelTestNote(id, passed = true, note = "Verified & complete on disk")
+                return@launch
+            }
+
+            when (entry.kind) {
+                "stt" -> {
+                    val vadId = activeModelPrefs?.getString("active_model_vad", "vad-silero") ?: "vad-silero"
+                    val res = host.runSerialized(
+                        engineId = EngineId.STT,
+                        action = "test_stt",
+                        modelId = entry.id,
+                        requiredBytes = MemoryGuardPolicy.SHERPA_STT_EST_BYTES,
+                        timeoutMs = 30_000L,
+                    ) {
+                        speechEngine.testSttLoadAndDecode(
+                            sttDir = storageManager.entryDir(entry.id),
+                            vadDir = storageManager.entryDir(vadId),
+                        )
+                    }
+                    when (res) {
+                        is EngineOpResult.Success -> setModelTestNote(id, true, res.value)
+                        is EngineOpResult.Failed -> setModelTestNote(id, false, res.reason)
+                        is EngineOpResult.Refused -> setModelTestNote(id, false, res.reason)
+                    }
+                }
+                "kws" -> {
+                    val thr = activeModelPrefs?.getFloat("kws_threshold", KwsEngineEvent.DEFAULT_KEYWORDS_THRESHOLD)
+                        ?: KwsEngineEvent.DEFAULT_KEYWORDS_THRESHOLD
+                    val res = host.runSerialized(
+                        engineId = EngineId.KWS,
+                        action = "test_kws",
+                        modelId = entry.id,
+                        requiredBytes = MemoryGuardPolicy.SHERPA_KWS_EST_BYTES,
+                        timeoutMs = 25_000L,
+                    ) {
+                        speechEngine.testKwsLoad(storageManager.entryDir(entry.id), thr)
+                    }
+                    when (res) {
+                        is EngineOpResult.Success -> setModelTestNote(id, true, res.value)
+                        is EngineOpResult.Failed -> setModelTestNote(id, false, res.reason)
+                        is EngineOpResult.Refused -> setModelTestNote(id, false, res.reason)
+                    }
+                }
+                "tts" -> {
+                    val espeakId = activeModelPrefs?.getString("active_model_tts-data", "tts-espeak-data") ?: "tts-espeak-data"
+                    val res = host.runSerialized(
+                        engineId = EngineId.TTS,
+                        action = "test_tts",
+                        modelId = entry.id,
+                        requiredBytes = MemoryGuardPolicy.SHERPA_TTS_EST_BYTES,
+                        timeoutMs = 30_000L,
+                    ) {
+                        val done = CompletableDeferred<EngineOpResult<String>>()
+                        speechEngine.speakTts(
+                            ttsDir = storageManager.entryDir(entry.id),
+                            espeakDataDir = storageManager.entryDir(espeakId),
+                            text = "আসসালামু আলাইকুম, আমি জার্ভিস।",
+                        ) { ev ->
+                            when (ev) {
+                                is TtsEngineEvent.Completed -> done.complete(
+                                    EngineOpResult.Success(
+                                        "Audible test OK: ${ev.totalSamples} samples @ ${ev.sampleRateHz} Hz (peak=${String.format(Locale.US, "%.2f", ev.peak)}, rms=${String.format(Locale.US, "%.2f", ev.rms)})",
+                                    ),
+                                )
+                                is TtsEngineEvent.Failed -> done.complete(EngineOpResult.Failed(ev.reason))
+                                is TtsEngineEvent.Stopped -> done.complete(EngineOpResult.Refused("Playback stopped"))
+                                else -> Unit
+                            }
+                        }
+                        withTimeoutOrNull(25_000L) { done.await() }
+                            ?: EngineOpResult.Failed("TTS self-test timed out")
+                    }
+                    when (res) {
+                        is EngineOpResult.Success -> setModelTestNote(id, true, res.value)
+                        is EngineOpResult.Failed -> setModelTestNote(id, false, res.reason)
+                        is EngineOpResult.Refused -> setModelTestNote(id, false, res.reason)
+                    }
+                }
+                else -> {
+                    measurementLog.log("MODEL_TEST", "${entry.id}: verified & complete on disk")
+                    setModelTestNote(id, true, "Verified & complete on disk (${engineId.displayName})")
+                }
+            }
+        }
+    }
+
+    private fun setModelTestNote(id: String, passed: Boolean, note: String) {
+        measurementLog.log("MODEL_TEST", "$id: ${if (passed) "PASS" else "FAIL"} — $note")
+        _state.update { current ->
+            current.copy(
+                models = current.models.map { m ->
+                    if (m.id == id) m.copy(testNote = note, testFailed = !passed) else m
+                },
+            )
         }
     }
 
@@ -1664,20 +2368,16 @@ private class AppSpeechSpikeCoordinator(
     override fun onScreenExited() {
         desiredSpikeMicToken = 0L
         micArbiter.enqueue {
-            // Release Speech Spike resources only if Wake Measure is NOT the active mic owner
-            if (micArbiter.ownerKind != MicOwnerKind.WAKE) {
-                micArbiter.ownerKind = MicOwnerKind.NONE
-                micArbiter.ownerToken = 0L
-                speechEngine.releaseAll()
-            } else {
-                speechEngine.stopTts()
+            // Only stop Speech Spike's own mic session — NEVER globally releaseAll()
+            // engines owned by the host while other screens/voice loop may use them.
+            if (micArbiter.ownerKind == MicOwnerKind.SPIKE_KWS || micArbiter.ownerKind == MicOwnerKind.SPIKE_VAD_STT) {
+                stopSpikeMicInsideArbiter("Stopped: exited Speech Spike screen")
             }
         }
         _state.update {
             it.copy(
                 kwsRunning = false,
                 vadSttRunning = false,
-                ttsSpeaking = false,
             )
         }
     }
@@ -3300,13 +4000,18 @@ private class AppVoiceLoopCoordinator(
     private val listeningController: WakeListeningController,
     private val stopSpikeMic: suspend () -> Unit,
     private val orbController: OrbOverlayController,
+    private val engineHost: JarvisEngineHost? = null,
 ) {
+    private val prefs = appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
     @Volatile private var listeningTurnId: String? = null
     @Volatile private var speakingTurnId: String? = null
     @Volatile private var lastSpokenKey: String? = null
     @Volatile private var finalDelivered: Boolean = false
 
     fun activeTurnId(): String? = listeningTurnId ?: speakingTurnId
+
+    private fun activeModelId(kind: String, defaultId: String): String =
+        prefs.getString("active_model_$kind", null)?.takeIf { it.isNotBlank() } ?: defaultId
 
     fun attachToBus() {
         eventBus.subscribe { envelope ->
@@ -3340,16 +4045,26 @@ private class AppVoiceLoopCoordinator(
 
     private fun newTurnId(): String = "voice-${SystemClock.elapsedRealtime()}"
 
-    private fun modelReady(id: String): Boolean =
-        storageManager.inspectState(id) != PersistedModelState.NotDownloaded
+    private fun modelReady(id: String, kind: String): Boolean =
+        storageManager.inspectState(id, kind) != PersistedModelState.NotDownloaded &&
+            storageManager.inspectCompleteness(id, kind).isComplete
 
     private fun startListening(turnId: String) {
         if (listeningTurnId == turnId) return
         stopSpeaking()
-        if (!modelReady("vad-silero") || !modelReady("stt-bn-zipformer")) {
+        val vadId = activeModelId("vad", "vad-silero")
+        val sttId = activeModelId("stt", "stt-bn-zipformer")
+        if (engineHost?.isQuarantined(EngineId.STT, sttId) == true) {
+            eventBus.publish(
+                JarvisEvent.AudioFailed("Bangla STT গতবার ক্র্যাশ করেছিল — নিরাপদ মোডে বন্ধ আছে। Models পাতায় Retry চাপুন।"),
+                turnId = turnId,
+            )
+            return
+        }
+        if (!modelReady(vadId, "vad") || !modelReady(sttId, "stt")) {
             eventBus.publish(
                 JarvisEvent.AudioFailed(
-                    "শোনার মডেল (VAD + Bangla STT) ডাউনলোড হয়নি। Models পাতা থেকে " +
+                    "শোনার মডেল (VAD + Bangla STT) সম্পূর্ণ নয় বা ডাউনলোড হয়নি। Models পাতা থেকে " +
                         "Silero VAD ও Bangla STT ডাউনলোড করুন, তারপর আবার Talk চাপুন।",
                 ),
                 turnId = turnId,
@@ -3368,8 +4083,8 @@ private class AppVoiceLoopCoordinator(
             micArbiter.ownerKind = MicOwnerKind.VOICE_LOOP
             runCatching {
                 speechEngine.startVadStt(
-                    vadDir = storageManager.entryDir("vad-silero"),
-                    sttDir = storageManager.entryDir("stt-bn-zipformer"),
+                    vadDir = storageManager.entryDir(vadId),
+                    sttDir = storageManager.entryDir(sttId),
                     minSilenceDurationSec = 0.8f,
                 ) { event -> onVadSttEvent(turnId, event) }
             }.onFailure { error ->
@@ -3410,6 +4125,7 @@ private class AppVoiceLoopCoordinator(
             }
             is VadSttEngineEvent.Failed -> {
                 listeningTurnId = null
+                engineHost?.recordError(EngineId.STT, "voice_loop", activeModelId("stt", "stt-bn-zipformer"), event.reason)
                 eventBus.publish(JarvisEvent.AudioFailed(event.reason), turnId = turnId)
                 restartWakeIfEnabled()
             }
@@ -3433,34 +4149,69 @@ private class AppVoiceLoopCoordinator(
         val key = "${turnId ?: ""}|$clean"
         if (lastSpokenKey == key) return
         lastSpokenKey = key
-        if (!modelReady("tts-bn-piper") || !modelReady("tts-espeak-data")) {
-            // Caption-only, honestly: end Speaking so the turn completes.
+
+        val ttsEnabled = prefs.getBoolean("tts_enabled", true)
+        val ttsId = activeModelId("tts", "tts-bn-piper")
+        val espeakId = activeModelId("tts-data", "tts-espeak-data")
+        if (!ttsEnabled || !modelReady(ttsId, "tts") || !modelReady(espeakId, "tts-data")) {
+            // Caption-only, honestly: never fake Speaking state.
             eventBus.publish(JarvisEvent.SpeechFinished, turnId = turnId)
             restartWakeIfEnabled()
             return
         }
+        if (engineHost?.isQuarantined(EngineId.TTS, ttsId) == true) {
+            eventBus.publish(JarvisEvent.SpeechFinished, turnId = turnId)
+            restartWakeIfEnabled()
+            return
+        }
+
         speakingTurnId = turnId
-        eventBus.publish(JarvisEvent.SpeechStarted(clean), turnId = turnId)
+        var speechStartedPublished = false
         val sentences = clean.split(Regex("(?<=[।.!?])\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
         scope.launch(Dispatchers.Default) {
+            val host = engineHost
             for (sentence in sentences) {
                 if (speakingTurnId != turnId) break
                 val done = CompletableDeferred<Boolean>()
-                runCatching {
-                    speechEngine.speakTts(
-                        ttsDir = storageManager.entryDir("tts-bn-piper"),
-                        espeakDataDir = storageManager.entryDir("tts-espeak-data"),
-                        text = sentence,
-                    ) { event ->
-                        when (event) {
-                            is TtsEngineEvent.Completed -> done.complete(true)
-                            is TtsEngineEvent.Stopped -> done.complete(false)
-                            is TtsEngineEvent.Failed -> done.complete(false)
-                            else -> Unit
+                val work: suspend () -> EngineOpResult<Unit> = {
+                    runCatching {
+                        speechEngine.speakTts(
+                            ttsDir = storageManager.entryDir(ttsId),
+                            espeakDataDir = storageManager.entryDir(espeakId),
+                            text = sentence,
+                        ) { event ->
+                            when (event) {
+                                is TtsEngineEvent.FirstAudioOutput -> {
+                                    // Emit SpeechStarted ONLY once real audio playback starts.
+                                    if (!speechStartedPublished && speakingTurnId == turnId) {
+                                        speechStartedPublished = true
+                                        eventBus.publish(JarvisEvent.SpeechStarted(clean), turnId = turnId)
+                                    }
+                                }
+                                is TtsEngineEvent.Completed -> done.complete(true)
+                                is TtsEngineEvent.Stopped -> done.complete(false)
+                                is TtsEngineEvent.Failed -> {
+                                    engineHost?.recordError(EngineId.TTS, "speak", ttsId, event.reason)
+                                    done.complete(false)
+                                }
+                                else -> Unit
+                            }
                         }
+                    }.onFailure { err ->
+                        engineHost?.recordError(EngineId.TTS, "speak", ttsId, err.message ?: err::class.java.simpleName)
+                        done.complete(false)
                     }
-                }.onFailure { done.complete(false) }
-                if (!done.await()) break
+                    val ok = withTimeoutOrNull(25_000L) { done.await() } ?: false
+                    if (ok) EngineOpResult.Success(Unit) else EngineOpResult.Failed("TTS failed or stopped")
+                }
+                val opRes = if (host != null) {
+                    host.runSerialized(EngineId.TTS, "speak", ttsId, MemoryGuardPolicy.SHERPA_TTS_EST_BYTES, timeoutMs = 30_000L) {
+                        work()
+                    }
+                } else {
+                    work()
+                }
+                if (!opRes.isSuccess) break
             }
             if (speakingTurnId == turnId) {
                 speakingTurnId = null
@@ -3812,6 +4563,8 @@ private class AppBrainModelsHost(
     private val entries: List<ModelManifestEntry>,
     private val manager: BrainModelManager,
     private val deviceProfiler: DeviceProfiler,
+    private val engineHost: JarvisEngineHost? = null,
+    private val llamaBridge: RealLlamaEngineBridge? = null,
 ) : BrainModelsHost {
 
     private val testNotes = MutableStateFlow<Map<String, Pair<Boolean, String>>>(emptyMap())
@@ -3878,26 +4631,35 @@ private class AppBrainModelsHost(
         job?.cancel()
         scope.launch(Dispatchers.IO) {
             runCatching { job?.join() }
+            if (llamaBridge?.loadedModelId == id) {
+                engineHost?.unloadBrainSafely() ?: manager.unloadModel()
+            }
             manager.deleteModel(id, confirmed = true)
+            refreshUi()
         }
     }
 
     override fun loadBrainModel(id: String) {
         scope.launch(Dispatchers.IO) {
-            manager.swapToModel(id)
+            engineHost?.loadBrainSafely(id) ?: manager.swapToModel(id)
+            refreshUi()
         }
     }
 
-    // Final3: Verify/Test/Use are real, never silent no-ops.
     private fun refreshUi() {
         val states = manager.modelStates.value
         _brainModels.value = mapBrainModelEntries(entries, states).map { ui ->
             val note = testNotes.value[ui.id]
+            val quarantinedReason = engineHost?.quarantineReason(
+                if (ui.roleLabel.contains("SLM", ignoreCase = true)) EngineId.SLM else EngineId.LLM,
+                ui.id,
+            )
             ui.copy(
+                phaseLabel = if (quarantinedReason != null) "Paused (quarantined)" else ui.phaseLabel,
                 isTesting = ui.id in testingIds.value,
                 isActivating = ui.id in activatingIds.value,
-                testNote = note?.second,
-                testFailed = note?.first == false,
+                testNote = quarantinedReason ?: note?.second,
+                testFailed = quarantinedReason != null || note?.first == false,
             )
         }
     }
@@ -3918,16 +4680,19 @@ private class AppBrainModelsHost(
         refreshUi()
         taskJobs[id] = scope.launch(Dispatchers.IO) {
             try {
-                val verified = manager.verifyModel(id, forceRehash = true) is BrainModelState.Ready
-                if (!verified) {
-                    testNotes.value = testNotes.value + (id to (false to "Test failed at verify step — see reason above."))
-                    return@launch
+                val res = engineHost?.testBrainSafely(id) ?: run {
+                    val verified = manager.verifyModel(id, forceRehash = true) is BrainModelState.Ready
+                    if (!verified) EngineOpResult.Failed("Test failed at verify step — see reason above.")
+                    else if (manager.swapToModel(id)) EngineOpResult.Success("Verified and loaded in RAM.")
+                    else EngineOpResult.Failed(manager.getLastLoadFailureReason(id) ?: "unknown error")
                 }
-                val loaded = manager.swapToModel(id)
-                testNotes.value = testNotes.value + (id to (loaded to
-                    if (loaded) "Test passed: verified and loaded in RAM, ready to answer."
-                    else "Test failed: verified but native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
-            } catch (ce: kotlinx.coroutines.CancellationException) { throw ce
+                when (res) {
+                    is EngineOpResult.Success -> testNotes.value = testNotes.value + (id to (true to res.value))
+                    is EngineOpResult.Failed -> testNotes.value = testNotes.value + (id to (false to "Test failed: ${res.reason}"))
+                    is EngineOpResult.Refused -> testNotes.value = testNotes.value + (id to (false to res.reason))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 testNotes.value = testNotes.value + (id to (false to "Test failed: ${e.message ?: e::class.java.simpleName}"))
             } finally {
@@ -3949,11 +4714,24 @@ private class AppBrainModelsHost(
                     testNotes.value = testNotes.value + (id to (false to "Use failed at verify step — see reason above."))
                     return@launch
                 }
-                val loaded = manager.swapToModel(id)
-                testNotes.value = testNotes.value + (id to (loaded to
-                    if (loaded) "Active: loaded in RAM, ready to answer."
-                    else "Use failed: native load failed — ${manager.getLastLoadFailureReason(id) ?: "unknown error"}"))
-            } catch (ce: kotlinx.coroutines.CancellationException) { throw ce
+                val entry = entries.firstOrNull { it.id == id }
+                if (entry != null) {
+                    appContext.getSharedPreferences("jarvis_companion_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("active_model_${entry.kind}", entry.id)
+                        .apply()
+                }
+                val res = engineHost?.loadBrainSafely(id) ?: run {
+                    if (manager.swapToModel(id)) EngineOpResult.Success(true)
+                    else EngineOpResult.Failed(manager.getLastLoadFailureReason(id) ?: "unknown error")
+                }
+                when (res) {
+                    is EngineOpResult.Success -> testNotes.value = testNotes.value + (id to (true to "Active & loaded in RAM, ready to answer."))
+                    is EngineOpResult.Failed -> testNotes.value = testNotes.value + (id to (false to "Use failed: ${res.reason}"))
+                    is EngineOpResult.Refused -> testNotes.value = testNotes.value + (id to (false to res.reason))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 testNotes.value = testNotes.value + (id to (false to "Use failed: ${e.message ?: e::class.java.simpleName}"))
             } finally {
@@ -3977,7 +4755,8 @@ private class AppBrainModelsHost(
 
     override fun unloadBrainModels() {
         scope.launch(Dispatchers.IO) {
-            manager.unloadModel()
+            engineHost?.unloadBrainSafely() ?: manager.unloadModel()
+            refreshUi()
         }
     }
 }
