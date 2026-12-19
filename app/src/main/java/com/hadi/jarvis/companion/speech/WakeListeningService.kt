@@ -166,6 +166,7 @@ class WakeListeningService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         val ctrl = controller
         val wasListening = listeningActive
         val wasStarting = startingActive
@@ -222,11 +223,6 @@ class WakeListeningService : Service() {
             .setOnlyAlertOnce(true)
             .addAction(stopAction)
             .build()
-    }
-
-    override fun onDestroy() {
-        isRunning = false
-        super.onDestroy()
     }
 
     companion object {
